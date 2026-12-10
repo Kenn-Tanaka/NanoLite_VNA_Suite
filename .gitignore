@@ -1,0 +1,14 @@
+build/
+.toolchain/
+toolchain_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.obj
+*.a
+.vscode/
+.vs/
+CMakeUserPresets.json
+.DS_Store
+Thumbs.db

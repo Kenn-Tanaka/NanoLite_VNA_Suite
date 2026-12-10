@@ -18,8 +18,16 @@ namespace vna {
 
 class ManualHtmlWindow : public wxHtmlWindow {
 public:
-    using wxHtmlWindow::wxHtmlWindow;
+    ManualHtmlWindow(
+        wxWindow* parent,
+        wxWindowID id = wxID_ANY,
+        const wxPoint& pos = wxDefaultPosition,
+        const wxSize& size = wxDefaultSize,
+        long style = wxHW_DEFAULT_STYLE);
+
     using wxHtmlWindow::ScrollToAnchor;
+
+    void applyPreferredFonts(Lang lang);
 };
 
 class ReferenceManualDialog : public wxDialog {

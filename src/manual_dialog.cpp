@@ -4,6 +4,9 @@
 #include <filesystem>
 #include <fstream>
 #include <wx/display.h>
+#include <wx/fontenum.h>
+#include <wx/html/htmlcell.h>
+#include <wx/html/winpars.h>
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
 #include <wx/utils.h>
@@ -16,7 +19,134 @@ wxString ML(Lang lang, const char* jaUtf8, const char* enUtf8) {
     return wxString::FromUTF8((lang == Lang::JA) ? jaUtf8 : enUtf8);
 }
 
+// Custom wxHtml tag handler for <mspan>, <sub>, and <sup>:
+// 1. <mspan>: forces transparent text background inside shaded math/table containers so
+//    italic overhangs and superscripts (e.g. 10^9)) are never clipped by adjacent cells.
+// 2. <sub>/<sup>: stock wxHtmlCell::SetScriptMode drops <sub> by only +(h+1)/6 (~1-2 px),
+//    leaving subscripts nearly flat on the baseline. Adding ~(charH+1)/4 lowers <sub>
+//    symmetrically (~6-8 px depending on DPI) below the baseline.
+class ManualMathTagHandler : public wxHtmlWinTagHandler {
+public:
+    wxString GetSupportedTags() override {
+        return wxT("MSPAN,SUB,SUP");
+    }
+
+    bool HandleTag(const wxHtmlTag& tag) override {
+        const wxString name = tag.GetName();
+        if (name == wxT("MSPAN")) {
+            const int oldBackMode = m_WParser->GetActualBackgroundMode();
+            const wxColour bgClr = m_WParser->GetActualBackgroundColor();
+            m_WParser->SetActualBackgroundMode(wxBRUSHSTYLE_TRANSPARENT);
+            m_WParser->GetContainer()->InsertCell(
+                new wxHtmlColourCell(bgClr, wxHTML_CLR_TRANSPARENT_BACKGROUND));
+
+            ParseInner(tag);
+
+            m_WParser->SetActualBackgroundMode(oldBackMode);
+            m_WParser->GetContainer()->InsertCell(
+                new wxHtmlColourCell(
+                    m_WParser->GetActualBackgroundColor(),
+                    oldBackMode == wxBRUSHSTYLE_TRANSPARENT
+                        ? wxHTML_CLR_TRANSPARENT_BACKGROUND
+                        : wxHTML_CLR_BACKGROUND));
+            return true;
+        }
+
+        const bool isSub = (name == wxT("SUB"));
+        const wxHtmlScriptMode oldMode = m_WParser->GetScriptMode();
+        const long oldBase = m_WParser->GetScriptBaseline();
+        const int oldSize = m_WParser->GetFontSize();
+
+        wxHtmlContainerCell* cont = m_WParser->GetContainer();
+        const int charH = std::max(12, m_WParser->GetCharHeight());
+        const long extraSubDrop = isSub ? std::max<long>(3, (charH + 1) / 4) : 0;
+
+        m_WParser->SetScriptMode(isSub ? wxHTML_SCRIPT_SUB : wxHTML_SCRIPT_SUP);
+        m_WParser->SetScriptBaseline(oldBase + extraSubDrop);
+
+        m_WParser->SetFontSize(std::max(1, oldSize - 2));
+        cont->InsertCell(new wxHtmlFontCell(m_WParser->CreateCurrentFont()));
+
+        ParseInner(tag);
+
+        m_WParser->SetFontSize(oldSize);
+        m_WParser->GetContainer()->InsertCell(
+            new wxHtmlFontCell(m_WParser->CreateCurrentFont()));
+
+        m_WParser->SetScriptBaseline(oldBase);
+        m_WParser->SetScriptMode(oldMode);
+        return true;
+    }
+};
+
+int countLoweredSubCells(const wxHtmlCell* cell) {
+    if (!cell) return 0;
+    int count = 0;
+    if (cell->GetScriptMode() == wxHTML_SCRIPT_SUB && cell->GetScriptBaseline() >= 4) {
+        ++count;
+    }
+    for (const wxHtmlCell* child = cell->GetFirstChild(); child; child = child->GetNext()) {
+        count += countLoweredSubCells(child);
+    }
+    return count;
+}
+
 }  // namespace
+
+ManualHtmlWindow::ManualHtmlWindow(
+    wxWindow* parent,
+    wxWindowID id,
+    const wxPoint& pos,
+    const wxSize& size,
+    long style)
+    : wxHtmlWindow(parent, id, pos, size, style) {
+    if (GetParser()) {
+        GetParser()->AddTagHandler(new ManualMathTagHandler());
+    }
+}
+
+void ManualHtmlWindow::applyPreferredFonts(Lang lang) {
+    // Windows 10/11 "Yu Gothic UI" Bold has a broken U+03A9 (Ω) glyph that renders
+    // as Cyrillic 'и'. Explicitly select Meiryo / BIZ UDPGothic / Yu Gothic (JA)
+    // or Segoe UI (EN), all of which render Ω, Greek, and math symbols cleanly.
+    struct Candidate {
+        const char* face;
+        int basePt;
+    };
+    static const Candidate kJaCandidates[] = {
+        {"Meiryo", 10},
+        {"BIZ UDPGothic", 10},
+        {"Yu Gothic", 11},
+        {"Segoe UI", 11},
+    };
+    static const Candidate kEnCandidates[] = {
+        {"Segoe UI", 11},
+        {"Calibri", 11},
+        {"Meiryo", 10},
+    };
+
+    wxString chosenFace;
+    int chosenPt = 11;
+    const Candidate* list = (lang == Lang::JA) ? kJaCandidates : kEnCandidates;
+    const size_t count = (lang == Lang::JA)
+        ? (sizeof(kJaCandidates) / sizeof(kJaCandidates[0]))
+        : (sizeof(kEnCandidates) / sizeof(kEnCandidates[0]));
+
+    for (size_t i = 0; i < count; ++i) {
+        wxString f = wxString::FromUTF8(list[i].face);
+        if (wxFontEnumerator::IsValidFacename(f)) {
+            chosenFace = f;
+            chosenPt = list[i].basePt;
+            break;
+        }
+    }
+
+    wxString fixedFace;
+    if (wxFontEnumerator::IsValidFacename(wxT("Consolas"))) {
+        fixedFace = wxT("Consolas");
+    }
+    SetStandardFonts(chosenPt, chosenFace, fixedFace);
+}
 
 ReferenceManualDialog::ReferenceManualDialog(wxWindow* parent, int initialChapterOneBased)
     : wxDialog(
@@ -77,7 +207,7 @@ ReferenceManualDialog::ReferenceManualDialog(wxWindow* parent, int initialChapte
     listChapters_ = new wxListBox(splitter_, wxID_ANY);
     htmlWin_ = new ManualHtmlWindow(splitter_, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxHW_SCROLLBAR_AUTO);
     htmlWin_->SetBorders(FromDIP(12));
-    htmlWin_->SetStandardFonts(11);
+    htmlWin_->applyPreferredFonts(manualLang_);
 
     splitter_->SplitVertically(listChapters_, htmlWin_, FromDIP(255));
     rootSizer->Add(splitter_, 1, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(8));
@@ -141,6 +271,7 @@ void ReferenceManualDialog::updateLocalizedChrome() {
 }
 
 void ReferenceManualDialog::rebuildHtmlContent(const std::string& scrollAnchor) {
+    htmlWin_->applyPreferredFonts(manualLang_);
     const std::string md = getReferenceManualMarkdown(manualLang_ == Lang::EN);
     const std::string query(txtSearch_->GetValue().ToUTF8());
 
@@ -280,7 +411,14 @@ bool ReferenceManualDialog::verifyForTest() {
     jumpToChapter(5);
     jumpToChapter(6);
 
-    // Exercise keyword search highlighting
+    // Verify custom subscript baseline lowering is active in parsed DOM cells
+    if (countLoweredSubCells(htmlWin_->GetInternalRepresentation()) < 20) return false;
+
+    // Exercise keyword search highlighting (including UTF-8 Ω symbol)
+    txtSearch_->SetValue(wxString::FromUTF8("\xCE\xA9"));
+    rebuildHtmlContent();
+    if (totalSearchHits_ < 5) return false;
+
     txtSearch_->SetValue(wxT("TRL"));
     rebuildHtmlContent();
     if (totalSearchHits_ < 3) return false;

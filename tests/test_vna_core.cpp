@@ -1588,11 +1588,64 @@ void testReferenceManualRenderer() {
             throw std::runtime_error("Search highlighting failed for '85032F'");
         }
         const std::string browserHtml = renderManualMarkdownToBrowserHtml(md, "Manual Test");
-        if (browserHtml.find("<!DOCTYPE html>") == std::string::npos) {
-            throw std::runtime_error("Standalone browser HTML wrapper missing DOCTYPE");
+        if (browserHtml.find("<!DOCTYPE html>") == std::string::npos ||
+            browserHtml.find("Yu Gothic UI") != std::string::npos) {
+            throw std::runtime_error("Standalone browser HTML wrapper invalid or contains broken Yu Gothic UI font");
+        }
+        if (r.html.find("<h4") != std::string::npos ||
+            r.html.find("\\ell") != std::string::npos ||
+            r.html.find("\\circ") != std::string::npos ||
+            r.html.find("<sup>circ</sup>") != std::string::npos ||
+            r.html.find("\xCE\xB1" "ell") != std::string::npos) {
+            throw std::runtime_error("Forced-italic <h4> or unconverted \\ell / \\circ found in rendered manual HTML");
         }
     }
-    std::cout << "[PASS] Embedded Reference Manual (JA/EN, 8 chapters, math/table HTML & search highlight)\n";
+
+    // Verify ISO 80000-2 / TeX italic vs. upright separation on concrete math & heading cases
+    {
+        const std::string sampleMd =
+            "#### (1) 収録範囲内（$f_{\\min} \\le f \\le f_{\\max}$）\n\n"
+            "$$C(f) = C_0 \\cdot 10^{-15} \\quad [\\text{F}]$$\n\n"
+            "位相 $90^\\circ$、$\\Gamma_T = +1$、$\\gamma\\ell = \\alpha\\ell + j\\beta\\ell$、"
+            "$\\mathbf{M}_{\\text{Thru}}$。\n";
+        const ManualRenderResult sr = renderManualMarkdownToWxHtml(sampleMd, "");
+
+        // Variables & lowercase Greek must be italic; numerals, units, functions, brackets, uppercase Greek upright
+        const char* mustContain[] = {
+            "<i>f</i><sub>min</sub>",
+            "<i>f</i><sub>max</sub>",
+            "<i>C</i>(<i>f</i>) = <i>C</i><sub>0</sub>",
+            "10<sup>-15</sup>",
+            "[F]",
+            "90\xC2\xB0",
+            "\xCE\x93<sub><i>T</i></sub> = +1",
+            "<i>\xCE\xB3\xE2\x84\x93</i> = <i>\xCE\xB1\xE2\x84\x93</i> + <i>j\xCE\xB2\xE2\x84\x93</i>",
+            "<b>M</b><sub>Thru</sub>",
+        };
+        for (const char* tok : mustContain) {
+            if (sr.html.find(tok) == std::string::npos) {
+                throw std::runtime_error(std::string("Math typography check missing expected token: ") + tok +
+                                         "\nActual HTML:\n" + sr.html);
+            }
+        }
+        const char* mustNotContain[] = {
+            "<h4",
+            "<i>[F]</i>",
+            "<i>0</i>",
+            "<i>10</i>",
+            "<i>-15</i>",
+            "<i>min</i>",
+            "<i>max</i>",
+            "<i>\xCE\x93</i>",
+            "<b><i>M</i></b>",
+        };
+        for (const char* bad : mustNotContain) {
+            if (sr.html.find(bad) != std::string::npos) {
+                throw std::runtime_error(std::string("Math typography check found forbidden italic token: ") + bad);
+            }
+        }
+    }
+    std::cout << "[PASS] Embedded Reference Manual (JA/EN, 8 chapters, ISO math typography & search highlight)\n";
 }
 
 }  // namespace

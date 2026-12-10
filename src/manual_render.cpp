@@ -68,17 +68,54 @@ bool needsParensForFrac(const std::string& htmlFrag) {
     return false;
 }
 
-std::string latexMathToHtml(const std::string& tex) {
+enum class MathStyle {
+    Normal,       // Variables & lowercase Greek in italic; digits, units, functions, uppercase Greek, operators upright
+    Upright,      // Everything upright (\text, \mathrm, \operatorname)
+    BoldUpright   // Everything upright inside <b>...</b> (\mathbf)
+};
+
+std::string wrapMathAtom(const std::string& htmlAtom, bool isVariableLike, MathStyle style) {
+    if (isVariableLike && style == MathStyle::Normal) {
+        return "<i>" + htmlAtom + "</i>";
+    }
+    return htmlAtom;
+}
+
+std::string mergeAdjacentItalicTags(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    const std::string needle = "</i><i>";
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t hit = s.find(needle, pos);
+        if (hit == std::string::npos) {
+            out.append(s, pos, std::string::npos);
+            break;
+        }
+        out.append(s, pos, hit - pos);
+        pos = hit + needle.size();
+    }
+    return out;
+}
+
+std::string latexMathToHtmlImpl(const std::string& tex, MathStyle style) {
     std::string out;
     size_t i = 0;
     const size_t n = tex.size();
+
+    if (style == MathStyle::Upright && i < n && tex[i] == ' ') {
+        out += "&nbsp;";
+        ++i;
+    }
 
     while (i < n) {
         if (tex[i] == '\\') {
             if (i + 1 < n && !std::isalpha(static_cast<unsigned char>(tex[i + 1]))) {
                 char nxt = tex[i + 1];
-                if (nxt == ',' || nxt == ';' || nxt == ' ' || nxt == '!') {
-                    out += " ";
+                if (nxt == ',' || nxt == ';' || nxt == ' ') {
+                    out += "&nbsp;";
+                } else if (nxt == '!') {
+                    // negative thin space: emit nothing
                 } else if (nxt == '\\') {
                     out += " ; ";
                 } else {
@@ -93,20 +130,23 @@ std::string latexMathToHtml(const std::string& tex) {
             const std::string cmd = tex.substr(start, i - start);
 
             if (cmd == "frac") {
-                std::string num = latexMathToHtml(readBracedOrSingle(tex, i));
-                std::string den = latexMathToHtml(readBracedOrSingle(tex, i));
+                std::string num = latexMathToHtmlImpl(readBracedOrSingle(tex, i), style);
+                std::string den = latexMathToHtmlImpl(readBracedOrSingle(tex, i), style);
                 if (needsParensForFrac(num)) num = "(" + num + ")";
                 if (needsParensForFrac(den)) den = "(" + den + ")";
                 out += num + " / " + den;
             } else if (cmd == "sqrt") {
-                std::string arg = latexMathToHtml(readBracedOrSingle(tex, i));
+                std::string arg = latexMathToHtmlImpl(readBracedOrSingle(tex, i), style);
                 out += "\xE2\x88\x9A(" + arg + ")";  // √(...)
             } else if (cmd == "text" || cmd == "mathrm" || cmd == "operatorname") {
-                out += escapeHtml(readBracedOrSingle(tex, i));
-            } else if (cmd == "mathbf" || cmd == "boldsymbol") {
-                out += "<b>" + latexMathToHtml(readBracedOrSingle(tex, i)) + "</b>";
-            } else if (cmd == "tilde" || cmd == "hat") {
-                out += latexMathToHtml(readBracedOrSingle(tex, i)) + (cmd == "tilde" ? "~" : "^");
+                out += latexMathToHtmlImpl(readBracedOrSingle(tex, i), MathStyle::Upright);
+            } else if (cmd == "mathbf") {
+                out += "<b>" + latexMathToHtmlImpl(readBracedOrSingle(tex, i), MathStyle::BoldUpright) + "</b>";
+            } else if (cmd == "boldsymbol") {
+                out += "<b>" + latexMathToHtmlImpl(readBracedOrSingle(tex, i), MathStyle::Normal) + "</b>";
+            } else if (cmd == "tilde" || cmd == "hat" || cmd == "bar") {
+                const char* suf = (cmd == "tilde") ? "~" : (cmd == "hat" ? "^" : "\xC2\xAF");
+                out += latexMathToHtmlImpl(readBracedOrSingle(tex, i), style) + suf;
             } else if (cmd == "begin") {
                 std::string env = readBracedOrSingle(tex, i);
                 std::string endTag = "\\end{" + env + "}";
@@ -114,7 +154,6 @@ std::string latexMathToHtml(const std::string& tex) {
                 if (endPos != std::string::npos) {
                     std::string body = tex.substr(i, endPos - i);
                     i = endPos + endTag.size();
-                    // Format small matrix cleanly as [ r1c1, r1c2 ; r2c1, r2c2 ]
                     std::string formatted = "[ ";
                     size_t p = 0;
                     while (p < body.size()) {
@@ -130,7 +169,7 @@ std::string latexMathToHtml(const std::string& tex) {
                             size_t nl = body.find("\\\\", p);
                             if (amp != std::string::npos) nextSep = std::min(nextSep, amp);
                             if (nl != std::string::npos) nextSep = std::min(nextSep, nl);
-                            formatted += latexMathToHtml(trimStr(body.substr(p, nextSep - p)));
+                            formatted += latexMathToHtmlImpl(trimStr(body.substr(p, nextSep - p)), style);
                             p = nextSep;
                         }
                     }
@@ -140,57 +179,111 @@ std::string latexMathToHtml(const std::string& tex) {
             } else if (cmd == "left" || cmd == "right") {
                 if (i < n && (tex[i] == '(' || tex[i] == ')' || tex[i] == '[' || tex[i] == ']' || tex[i] == '|')) {
                     out.push_back(tex[i++]);
+                } else if (i < n && tex[i] == '.') {
+                    ++i;
                 }
-            } else if (cmd == "Gamma") out += "\xCE\x93";
-            else if (cmd == "Delta") out += "\xCE\x94";
-            else if (cmd == "Omega") out += "\xCE\xA9";
-            else if (cmd == "alpha") out += "\xCE\xB1";
-            else if (cmd == "beta") out += "\xCE\xB2";
-            else if (cmd == "gamma") out += "\xCE\xB3";
-            else if (cmd == "delta") out += "\xCE\xB4";
-            else if (cmd == "varepsilon" || cmd == "epsilon") out += "\xCE\xB5";
-            else if (cmd == "theta") out += "\xCE\xB8";
-            else if (cmd == "lambda") out += "\xCE\xBB";
-            else if (cmd == "pi") out += "\xCF\x80";
-            else if (cmd == "tau") out += "\xCF\x84";
-            else if (cmd == "omega") out += "\xCF\x89";
-            else if (cmd == "cdot") out += " \xC2\xB7 ";
-            else if (cmd == "times") out += " \xC3\x97 ";
-            else if (cmd == "pm") out += "\xC2\xB1";
-            else if (cmd == "le" || cmd == "leq") out += " \xE2\x89\xA4 ";
-            else if (cmd == "ge" || cmd == "geq") out += " \xE2\x89\xA5 ";
-            else if (cmd == "ne" || cmd == "neq") out += " \xE2\x89\xA0 ";
-            else if (cmd == "approx") out += " \xE2\x89\x88 ";
-            else if (cmd == "equiv") out += " \xE2\x89\xA1 ";
-            else if (cmd == "sim") out += " ~ ";
-            else if (cmd == "in") out += " \xE2\x88\x88 ";
-            else if (cmd == "parallel") out += " || ";
-            else if (cmd == "leftarrow") out += " \xE2\x86\x90 ";
-            else if (cmd == "to" || cmd == "rightarrow") out += " \xE2\x86\x92 ";
+            }
+            // Uppercase Greek letters: upright per TeX / ISO 80000-2
+            else if (cmd == "Gamma")  out += "\xCE\x93";
+            else if (cmd == "Delta")  out += "\xCE\x94";
+            else if (cmd == "Theta")  out += "\xCE\x98";
+            else if (cmd == "Lambda") out += "\xCE\x9B";
+            else if (cmd == "Xi")     out += "\xCE\x9E";
+            else if (cmd == "Pi")     out += "\xCE\xA0";
+            else if (cmd == "Sigma")  out += "\xCE\xA3";
+            else if (cmd == "Phi")    out += "\xCE\xA6";
+            else if (cmd == "Psi")    out += "\xCE\xA8";
+            else if (cmd == "Omega")  out += "\xCE\xA9";
+            // Lowercase Greek letters & script ell: italic variable style per TeX / ISO 80000-2
+            else if (cmd == "alpha")                          out += wrapMathAtom("\xCE\xB1", true, style);
+            else if (cmd == "beta")                           out += wrapMathAtom("\xCE\xB2", true, style);
+            else if (cmd == "gamma")                          out += wrapMathAtom("\xCE\xB3", true, style);
+            else if (cmd == "delta")                          out += wrapMathAtom("\xCE\xB4", true, style);
+            else if (cmd == "varepsilon" || cmd == "epsilon") out += wrapMathAtom("\xCE\xB5", true, style);
+            else if (cmd == "zeta")                           out += wrapMathAtom("\xCE\xB6", true, style);
+            else if (cmd == "eta")                            out += wrapMathAtom("\xCE\xB7", true, style);
+            else if (cmd == "theta" || cmd == "vartheta")     out += wrapMathAtom("\xCE\xB8", true, style);
+            else if (cmd == "kappa")                          out += wrapMathAtom("\xCE\xBA", true, style);
+            else if (cmd == "lambda")                         out += wrapMathAtom("\xCE\xBB", true, style);
+            else if (cmd == "mu")                             out += wrapMathAtom("\xCE\xBC", true, style);
+            else if (cmd == "nu")                             out += wrapMathAtom("\xCE\xBD", true, style);
+            else if (cmd == "xi")                             out += wrapMathAtom("\xCE\xBE", true, style);
+            else if (cmd == "pi")                             out += wrapMathAtom("\xCF\x80", true, style);
+            else if (cmd == "rho")                            out += wrapMathAtom("\xCF\x81", true, style);
+            else if (cmd == "sigma")                          out += wrapMathAtom("\xCF\x83", true, style);
+            else if (cmd == "tau")                            out += wrapMathAtom("\xCF\x84", true, style);
+            else if (cmd == "phi" || cmd == "varphi")         out += wrapMathAtom("\xCF\x86", true, style);
+            else if (cmd == "chi")                            out += wrapMathAtom("\xCF\x87", true, style);
+            else if (cmd == "psi")                            out += wrapMathAtom("\xCF\x88", true, style);
+            else if (cmd == "omega")                          out += wrapMathAtom("\xCF\x89", true, style);
+            else if (cmd == "ell")                            out += wrapMathAtom("\xE2\x84\x93", true, style);
+            // Operators, relations, units/symbols: upright
+            else if (cmd == "circ")                           out += "\xC2\xB0";
+            else if (cmd == "cdot")                           out += " \xC2\xB7 ";
+            else if (cmd == "times")                          out += " \xC3\x97 ";
+            else if (cmd == "pm")                             out += "\xC2\xB1";
+            else if (cmd == "mp")                             out += "\xE2\x88\x93";
+            else if (cmd == "le" || cmd == "leq")             out += " \xE2\x89\xA4 ";
+            else if (cmd == "ge" || cmd == "geq")             out += " \xE2\x89\xA5 ";
+            else if (cmd == "ne" || cmd == "neq")             out += " \xE2\x89\xA0 ";
+            else if (cmd == "approx")                         out += " \xE2\x89\x88 ";
+            else if (cmd == "equiv")                          out += " \xE2\x89\xA1 ";
+            else if (cmd == "sim")                            out += " ~ ";
+            else if (cmd == "propto")                         out += " \xE2\x88\x9D ";
+            else if (cmd == "in")                             out += " \xE2\x88\x88 ";
+            else if (cmd == "infty")                          out += "\xE2\x88\x9E";
+            else if (cmd == "partial")                        out += "\xE2\x88\x82";
+            else if (cmd == "nabla")                          out += "\xE2\x88\x87";
+            else if (cmd == "parallel")                       out += " || ";
+            else if (cmd == "leftarrow")                      out += " \xE2\x86\x90 ";
+            else if (cmd == "to" || cmd == "rightarrow")      out += " \xE2\x86\x92 ";
             else if (cmd == "implies" || cmd == "Rightarrow") out += " \xE2\x87\x92 ";
+            else if (cmd == "iff" || cmd == "Leftrightarrow") out += " \xE2\x87\x94 ";
             else if (cmd == "dots" || cmd == "ldots" || cmd == "cdots") out += "...";
-            else if (cmd == "angle") out += "\xE2\x88\xA0";
-            else if (cmd == "quad") out += " &nbsp;&nbsp; ";
-            else if (cmd == "qquad") out += " &nbsp;&nbsp;&nbsp;&nbsp; ";
+            else if (cmd == "angle")                          out += "\xE2\x88\xA0";
+            else if (cmd == "quad")                           out += " &nbsp;&nbsp; ";
+            else if (cmd == "qquad")                          out += " &nbsp;&nbsp;&nbsp;&nbsp; ";
+            // Standard mathematical functions: upright
             else if (cmd == "min" || cmd == "max" || cmd == "det" || cmd == "arg" ||
-                     cmd == "sin" || cmd == "cos" || cmd == "tan" || cmd == "exp" || cmd == "log") {
+                     cmd == "sin" || cmd == "cos" || cmd == "tan" || cmd == "cot" ||
+                     cmd == "sec" || cmd == "csc" || cmd == "arcsin" || cmd == "arccos" ||
+                     cmd == "arctan" || cmd == "sinh" || cmd == "cosh" || cmd == "tanh" ||
+                     cmd == "exp" || cmd == "log" || cmd == "ln" || cmd == "lim" ||
+                     cmd == "Re" || cmd == "Im") {
                 out += cmd;
             } else {
                 out += escapeHtml(cmd);
             }
         } else if (tex[i] == '^') {
             ++i;
-            out += "<sup>" + latexMathToHtml(readBracedOrSingle(tex, i)) + "</sup>";
+            std::string supArg = trimStr(readBracedOrSingle(tex, i));
+            if (supArg == "\\circ") {
+                out += "\xC2\xB0";  // 90^\circ -> upright 90°
+            } else {
+                out += "<sup>" + latexMathToHtmlImpl(supArg, style) + "</sup>";
+            }
         } else if (tex[i] == '_') {
             ++i;
-            out += "<sub>" + latexMathToHtml(readBracedOrSingle(tex, i)) + "</sub>";
+            out += "<sub>" + latexMathToHtmlImpl(readBracedOrSingle(tex, i), style) + "</sub>";
         } else if (tex[i] == '{' || tex[i] == '}') {
             ++i;
+        } else if (std::isalpha(static_cast<unsigned char>(tex[i]))) {
+            const size_t start = i;
+            while (i < n && std::isalpha(static_cast<unsigned char>(tex[i]))) ++i;
+            out += wrapMathAtom(escapeHtml(tex.substr(start, i - start)), true, style);
+        } else if (std::isdigit(static_cast<unsigned char>(tex[i])) || tex[i] == '.') {
+            const size_t start = i;
+            while (i < n && (std::isdigit(static_cast<unsigned char>(tex[i])) || tex[i] == '.')) ++i;
+            out += escapeHtml(tex.substr(start, i - start));  // Numerals always upright
         } else {
-            out += escapeHtml(std::string(1, tex[i++]));
+            out += escapeHtml(std::string(1, tex[i++]));      // Brackets, operators, punctuation upright
         }
     }
     return out;
+}
+
+std::string latexMathToHtml(const std::string& tex) {
+    return mergeAdjacentItalicTags(latexMathToHtmlImpl(tex, MathStyle::Normal));
 }
 
 std::string formatInlineMarkdown(const std::string& line) {
@@ -210,13 +303,13 @@ std::string formatInlineMarkdown(const std::string& line) {
                 continue;
             }
         }
-        // 2. Inline math $...$
+        // 2. Inline math $...$ (token-level italic/upright separation; no outer <i>)
         if (line[i] == '$' && (i + 1 < n && line[i + 1] != '$')) {
             size_t end = line.find('$', i + 1);
             if (end != std::string::npos) {
-                out += "<font color=\"#0f2942\"><i>" +
+                out += "<mspan class=\"math\"><font face=\"Cambria,Segoe UI,Meiryo\" color=\"#0f2942\">" +
                        latexMathToHtml(line.substr(i + 1, end - i - 1)) +
-                       "</i></font>";
+                       "</font></mspan>";
                 i = end + 1;
                 continue;
             }
@@ -472,9 +565,9 @@ ManualRenderResult renderManualMarkdownToWxHtml(
                 }
             }
             html << "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"8\" bgcolor=\"#f4f7fb\">"
-                 << "<tr><td align=\"center\"><font color=\"#0f2942\"><i>"
+                 << "<tr><td align=\"center\"><mspan class=\"math\"><font face=\"Cambria,Segoe UI,Meiryo\" color=\"#0f2942\">"
                  << latexMathToHtml(trimStr(expr))
-                 << "</i></font></td></tr></table><p></p>\n";
+                 << "</font></mspan></td></tr></table><p></p>\n";
             continue;
         }
 
@@ -505,9 +598,10 @@ ManualRenderResult renderManualMarkdownToWxHtml(
                          << formatInlineMarkdown(headingText)
                          << "</font></h3>\n";
                 } else {
-                    html << "<h4><font color=\"#334155\">"
+                    // Avoid <h4> because wxHtmlWindow hardcodes H4/H6 to non-bold italic.
+                    html << "<p><font color=\"#334155\"><b>"
                          << formatInlineMarkdown(headingText)
-                         << "</font></h4>\n";
+                         << "</b></font></p>\n";
                 }
                 ++idx;
                 continue;
@@ -647,8 +741,9 @@ std::string renderManualMarkdownToBrowserHtml(
         << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
         << "<title>" << escapeHtml(pageTitleUtf8) << "</title>\n"
         << "<style>\n"
-        << "  body { font-family: 'Segoe UI', 'Yu Gothic UI', 'Meiryo', sans-serif; "
+        << "  body { font-family: 'Segoe UI', 'Meiryo', 'BIZ UDPGothic', 'Yu Gothic', sans-serif; "
            "max-width: 1020px; margin: 24px auto; padding: 0 20px; line-height: 1.68; color: #1e293b; }\n"
+        << "  .math { font-family: 'Cambria', 'Times New Roman', 'Segoe UI', 'Meiryo', serif; }\n"
         << "  table { border-collapse: collapse; margin: 12px 0; }\n"
         << "  th, td { border-color: #cbd5e1; }\n"
         << "  tt, pre { font-family: 'Consolas', 'Courier New', monospace; }\n"

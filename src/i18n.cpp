@@ -1,4 +1,5 @@
 #include "i18n.hpp"
+#include "app_version.hpp"
 
 #include <array>
 
@@ -184,8 +185,8 @@ constexpr std::array<TranslationEntry, static_cast<size_t>(StrId::Count)> kStrin
     {"連続測定を停止しました", "Continuous sweep stopped"},
     {"エラー", "Error"},
     {"情報", "Information"},
-    {"NanoLite VNA Suite (VNA・インピーダンス測定スイート)\nCopyright (c) 2026 Kenichiro Tanaka\nReleased under the MIT License.\n\nC++17 / wxWidgets 完全静的リンク・スタンドアロン構成\n対応機種: NanoVNA V2 (S-A-A-2), LiteVNA 62/64, NanoVNA-H / H4\n機能: S11/S21, スミスチャート, SOLT / Keysight互換校正キット / 実測標準 / マルチラインTRL校正, LCRインピーダンス測定 (反射/直列/シャント), TDR・タイムドメインゲーティング, Touchstone/CSV出力, MCPサーバー連携\n\nThird-Party Notice: Uses wxWidgets (wxWindows Library Licence v3.1), MinGW-w64 runtime, LibTIFF, Expat, Tcl regex, libpng, and zlib. This software is based in part on the work of the Independent JPEG Group. See THIRD_PARTY_NOTICES.md or Help -> Reference Manual (Sec. 8.3) for full notices.",
-     "NanoLite VNA Suite (VNA & Impedance Analyzer)\nCopyright (c) 2026 Kenichiro Tanaka\nReleased under the MIT License.\n\nStatically linked standalone C++17 / wxWidgets suite.\nSupports NanoVNA V2 (S-A-A-2), LiteVNA 62/64, and NanoVNA-H / H4:\nS11/S21, Smith Chart, SOLT / Keysight Cal Kits / Data-Based Standards / Multiline TRL, LCR Impedance (Reflection/Series/Shunt), TDR & Time Gating, Touchstone/CSV export, and MCP server.\n\nThird-Party Notice: Uses wxWidgets (wxWindows Library Licence v3.1), MinGW-w64 runtime, LibTIFF, Expat, Tcl regex, libpng, and zlib. This software is based in part on the work of the Independent JPEG Group. See THIRD_PARTY_NOTICES.md or Help -> Reference Manual (Sec. 8.3) for full notices."},
+    {"NanoLite VNA Suite " NANOLITE_VERSION_DISPLAY " (VNA・インピーダンス測定スイート)\nCopyright (c) 2026 Kenichiro Tanaka\nReleased under the MIT License.\n\nC++17 / wxWidgets 完全静的リンク・スタンドアロン構成\n対応機種: NanoVNA V2 (S-A-A-2), LiteVNA 62/64, NanoVNA-H / H4\n機能: 4チャネル独立スイープ・擬似対数掃引・独立対数X軸・設定/校正状態保存呼出, S11/S21, スミスチャート, SOLT / Keysight互換校正キット / 実測標準 / マルチラインTRL校正, LCRインピーダンス測定 (反射/直列/シャント), TDR・タイムドメインゲーティング, Touchstone/CSV出力, MCPサーバー連携\n\nThird-Party Notice: Uses wxWidgets (wxWindows Library Licence v3.1), MinGW-w64 runtime, LibTIFF, Expat, Tcl regex, libpng, and zlib. This software is based in part on the work of the Independent JPEG Group. See THIRD_PARTY_NOTICES.md or Help -> Reference Manual (Sec. 8.3) for full notices.",
+     "NanoLite VNA Suite " NANOLITE_VERSION_DISPLAY " (VNA & Impedance Analyzer)\nCopyright (c) 2026 Kenichiro Tanaka\nReleased under the MIT License.\n\nStatically linked standalone C++17 / wxWidgets suite.\nSupports NanoVNA V2 (S-A-A-2), LiteVNA 62/64, and NanoVNA-H / H4:\n4-Channel independent sweep/calibration, pseudo-log sweep, independent Log X display, setup & calibrated state save/recall, S11/S21, Smith Chart, SOLT / Keysight Cal Kits / Data-Based Standards / Multiline TRL, LCR Impedance (Reflection/Series/Shunt), TDR & Time Gating, Touchstone/CSV export, and MCP server.\n\nThird-Party Notice: Uses wxWidgets (wxWindows Library Licence v3.1), MinGW-w64 runtime, LibTIFF, Expat, Tcl regex, libpng, and zlib. This software is based in part on the work of the Independent JPEG Group. See THIRD_PARTY_NOTICES.md or Help -> Reference Manual (Sec. 8.3) for full notices."},
     {"校正標準を取得しました", "Calibration standard captured"},
     {"校正データを保存しました", "Calibration saved"},
     {"校正データを読み込みました", "Calibration loaded"},
@@ -203,7 +204,57 @@ constexpr std::array<TranslationEntry, static_cast<size_t>(StrId::Count)> kStrin
     {"校正キット定義・実測標準・TRL校正", "Calibration Kit, Data Standards & TRL Calibration"},
     {"TRL 校正有効", "TRL Cal Ready"},
     {"リファレンスマニュアル(&M)...\tF1", "Reference &Manual...\tF1"},
-    {"キャリブレーション解説(&C)...", "&Calibration Guide..."}
+    {"キャリブレーション解説(&C)...", "&Calibration Guide..."},
+
+    {"チャネル(&N)", "Cha&nnel"},
+    {"Ch1 を選択\tCtrl+1", "Select &Ch1\tCtrl+1"},
+    {"Ch2 を選択\tCtrl+2", "Select C&h2\tCtrl+2"},
+    {"Ch3 を選択\tCtrl+3", "Select Ch&3\tCtrl+3"},
+    {"Ch4 を選択\tCtrl+4", "Select Ch&4\tCtrl+4"},
+    {"交互連続スイープ (Alternate)", "&Alternate Continuous Sweep"},
+    {"巡回対象チャネル", "Alternate Sweep &Targets"},
+    {"現在のチャネルを他Chへ複製", "&Copy Active Channel To"},
+    {"現在のチャネルを初期化", "&Reset Active Channel"},
+    {"チャネル", "Channel"},
+    {"交互掃引:", "Alt Sweep:"},
+    {"Ch複製...", "Copy Ch..."},
+    {"Ch初期化", "Reset Ch"},
+    {"%s へ複製（設定＋校正）", "Copy to %s (Settings + Cal)"},
+    {"%s へ複製（設定のみ）", "Copy to %s (Settings Only)"},
+    {"現在のチャネルの測定データ・校正・タイムゲート設定を初期化しますか？",
+     "Reset measurement data, calibration, and time-gate settings for the active channel?"},
+    {"チャネル設定を複製しました", "Channel settings copied"},
+    {"チャネルを初期化しました", "Channel reset"},
+    {"未測定", "No Data"},
+    {"Ch表示:", "Ch View:"},
+    {"単一 (現在Ch)", "Single (Active Ch)"},
+    {"重ね (現在Ch帯域)", "Overlay (Active Span)"},
+    {"重ね (全Ch帯域)", "Overlay (Full Span)"},
+    {"分割 (有効Ch)", "Split Grid (Multi-Ch)"},
+
+    {"掃引方式:", "Spacing:"},
+    {"線形 (Linear)", "Linear"},
+    {"擬似対数 (Log)", "Pseudo-Log"},
+    {"対数X軸", "Log X"},
+
+    {"設定を保存（校正含む） (.vnas.json)...\tCtrl+S", "&Save Setup (with Cal) (.vnas.json)...\tCtrl+S"},
+    {"設定を呼び戻す (.vnas.json)...\tCtrl+O", "&Recall Setup (.vnas.json)...\tCtrl+O"},
+    {"校正状態のみ保存（全Ch, .vnacal.json）...", "Save &Calibration State Only (All Ch)..."},
+    {"校正状態のみ呼び戻す（全Ch）...", "Recall Calibration State &Only (All Ch)..."},
+    {"設定のみ保存（校正除く）...", "Save Setup Only (&No Cal)..."},
+    {"クイック保存・呼出（状態 1〜4）", "&Quick State Slots (1-4)"},
+    {"状態 %d へ保存（設定＋校正）", "Save to Slot %d (Setup + Cal)"},
+    {"状態 %d を呼出 (%s)", "Recall Slot %d (%s)"},
+    {"空", "Empty"},
+    {"起動時に前回設定を復元", "Restore &Last Session on Startup"},
+    {"すべての設定を初期化...", "Reset &All Settings..."},
+    {"設定を保存しました", "Setup state saved"},
+    {"全チャネルの校正状態を保存しました", "All-channel calibration state saved"},
+    {"設定を呼び戻しました", "Setup state recalled"},
+    {"全チャネルの校正状態を呼び戻しました", "All-channel calibration state recalled"},
+    {"全 4 チャネルの測定データ・設定・校正・タイムゲートを初期状態へ戻しますか？",
+     "Reset measurement data, settings, calibrations, and time gates for all 4 channels to factory defaults?"},
+    {"すべての設定を初期化しました", "All settings reset to defaults"}
 }};
 
 }  // namespace

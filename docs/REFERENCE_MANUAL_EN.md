@@ -1,6 +1,6 @@
-# NanoLite VNA Suite — Reference Manual
+# NanoLite VNA Suite — Reference Manual (Ver. 20261217.1)
 
-This manual documents **NanoLite VNA Suite** (`NanoLiteVNA.exe`) and its companion stdio MCP server (`NanoLiteVNA_MCP.exe`).  
+This manual documents **NanoLite VNA Suite Ver. 20261217.1** (`NanoLiteVNA.exe`) and its companion stdio MCP server (`NanoLiteVNA_MCP.exe`), versioned with Calendar Versioning (`Ver. yyyymmdd.n`).  
 Special emphasis is placed on **VNA calibration methods (Ideal SOLT, Keysight / NanoVNA-Saver compatible Calibration Kits, Enhanced Response, Data-Based measured standards, and TRL / Multiline TRL / TRM de-embedding)** and how measured standard datasets are interpolated and renormalized.
 
 ---
@@ -11,16 +11,26 @@ Special emphasis is placed on **VNA calibration methods (Ideal SOLT, Keysight / 
 
 - **100% Standalone Single Executable**: Statically linked with C++17, wxWidgets, and the MinGW runtime—no external DLLs or Python runtime required. This manual is compiled directly into `NanoLiteVNA.exe`, so it is always accessible via **Help -> Reference Manual... (`F1`)** even when distributing only the `.exe`.
 - **Real-Time Bilingual UI**: Instant switching between Japanese and English under the **Language** menu.
-- **Companion MCP Server**: `NanoLiteVNA_MCP.exe` shares the exact `vna_core` engine and exposes 19 JSON-RPC 2.0 tools for AI-driven VNA automation.
+- **Companion MCP Server**: `NanoLiteVNA_MCP.exe` shares the exact `vna_core` engine and exposes 22 JSON-RPC 2.0 tools across 4 independent channels (including GUI-compatible `.vnas.json` / `.vnacal.json` state save/load) for AI-driven VNA automation.
 
 ### 1.2 Supported VNA Devices
 
 | Device Family | USB VID/PID | Protocol | Max Native Segment | IFBW Control |
 |---|---|---|---|---|
-| **NanoVNA V2 (S-A-A-2 / V2_2 / Plus / Plus4)** | `VID_04B4&PID_0008` | V2 Binary FIFO | 201 pts (auto-segmented beyond) | Register `0x40` |
+| **NanoVNA V2 (S-A-A-2 / V2_2 / V2N / Plus・Plus4 open-protocol FW)** | `VID_04B4&PID_0008` | V2 Binary FIFO | 201 pts (auto-segmented beyond) | Register `0x40` |
 | **LiteVNA 62 / LiteVNA 64** | `VID_04B4&PID_0008` | V2 Binary FIFO | 201 pts (up to 4001 pts segmented) | Register `0x40` |
-| **NanoVNA-H** (Legacy v0.2–v0.4 & DiSlord v1.x) | `VID_0483&PID_5740` | ChibiOS Text Shell | 101 pts (auto-segmented) | `bandwidth` command |
+| **Original NanoVNA / NanoVNA-H** (Legacy v0.2–v0.4 & DiSlord v1.x) | `VID_0483&PID_5740` | ChibiOS Text Shell | 101 pts (auto-segmented) | `bandwidth` command |
 | **NanoVNA-H4** | `VID_0483&PID_5740` | ChibiOS Text Shell | 401 pts (auto-segmented) | `bandwidth` command |
+
+### 1.3 Unsupported or Restricted NanoVNA Derivatives
+
+| Model Family | Status | Technical Reason for Non-Support or Restriction |
+|---|---|---|
+| **Newer Sysjoint / Deepelec / Chelegance (JNCRadio) Models** (`NanoVNA-F V2` / `F V3`, `DeepVNA 101`, `SV4401A` / `SV6301A`, `JNCRadio VNA 3G`) | **Unsupported / Partially Restricted** | (1) Many units use USB-UART bridges (e.g., CH340 `VID_1A86&PID_7523`) or custom CDC VID/PIDs outside auto-priority port matching. (2) The text-shell driver strictly expects a trailing-space `"ch> "` prompt and valid `info` + `version` responses; firmware variants using modified prompts or command sets will time out during handshake. (3) Native text-shell segments are currently clamped to `401` points (sweeps on 801/1001-pt hardware would be partitioned). |
+| **NanoVNA V2 Plus4 / V2 Plus4 Pro (Plus5)** (**with 2022+ Official Locked NanoRFE Firmware**) | **Unsupported** (Open-protocol FW units work) | Starting in 2022, official NanoRFE firmware builds (paired with `NanoVNA-QT`) introduced proprietary anti-clone stream scrambling/handshake changes over the USB FIFO that cannot be decoded via the open V2 binary protocol. |
+| **LibreVNA** (100 kHz–6 GHz Full 2-Port 4-Receiver USB VNA) | **No Direct USB Control** (Offline file analysis supported) | Does not expose a USB CDC virtual COM port; it uses a custom WinUSB/libusb bulk binary protocol or `LibreVNA-GUI`'s TCP SCPI server (port `19542`). Touchstone `.s1p`/`.s2p` files exported from `LibreVNA-GUI` can still be imported for TRL de-embedding, TDR gating, and LCR analysis. |
+| **Other Non-NanoVNA USB VNAs** (`PocketVNA`, `VNWA 3E/3SE`, `miniVNA` series) | **No Direct USB Control** (Offline file analysis supported) | Use USB Audio, HID, or vendor-specific binary protocols incompatible with NanoVNA V1/V2 serial protocols (offline Touchstone analysis remains available). |
+| **tinySA / tinySA Ultra / tinypFA** | **Out of Scope (Unsupported)** | Although sharing `VID_0483&PID_5740` and a `ch> ` shell with NanoVNA-H, these are scalar spectrum/phase analyzers rather than complex $S_{11}/S_{21}$ vector network analyzers. |
 
 ---
 
@@ -30,6 +40,8 @@ Special emphasis is placed on **VNA calibration methods (Ideal SOLT, Keysight / 
 - **Start/Stop & Center/Span**: Bidirectionally synchronized on focus change.
 - **Points (2–4001) & Averages (1–100)**: Sweeps exceeding native device segment limits are automatically partitioned and stitched seamlessly.
 - **IFBW (`Auto` / `4000 Hz` down to `50 Hz`)**: Lower IFBW improves dynamic range and lowers the noise floor at the expense of sweep speed. On V2/LiteVNA hardware, register `0x40` is synchronized inside USB data mode with a 1-record barrier so the very first sweep after an IFBW change is free of mid-sweep FIFO resets.
+- **Sweep Spacing (`Linear` / `Pseudo-Log`)**: `Linear` (default) uses uniform frequency steps ideal for narrowband sweeps and TDR / Time Domain Gating. `Pseudo-Log` partitions wideband spans on linear-sweep VNA hardware into geometric linear sub-bands (target 3 sub-bands per decade with automatic throttling to keep at least ~8 intervals per sub-band on low-point sweeps, and automatic linear fallback when `Stop/Start <= 1.5`), dramatically increasing low-frequency sampling density for wideband LCR / SRF and filter Bode plots while maintaining strict integer-Hz monotonicity and zero duplicate boundary points.
+- **4 Independent VNA Channels (`Ch1`–`Ch4`, `Ctrl+1`–`Ctrl+4`) & Alternate Sweep**: Each channel maintains its own frequency range, point count, averages, IFBW, sweep spacing, reference $Z_0$, full **SOLT / Cal Kit / TRL calibration**, Time Domain Gate, reference trace, LCR settings, manual Y-scales, independent `Log X` axis states, and markers (`*` marks channels with active calibration). Use **Copy Ch...** to clone settings (with or without calibration) to another channel, and enable **Alt Sweep** during continuous measurement to round-robin across selected channels (e.g., dual-band `144 MHz` and `430 MHz` tuning without wasting points on intermediate spectrum).
 
 ---
 
@@ -147,7 +159,7 @@ The exact closed-form solver accounts for both Left fixture source match $L_{22}
 
 ## 7. VNA Plots, Impedance (LCR), TDR & Time Domain Gating
 
-- **VNA Formats & Manual Y-Scale**: LogMag, LinearMag, Phase, Unwrapped Phase, VSWR, Return Loss, and Group Delay, with per-format Auto/Manual Y-axis limits and up to 4 synchronized markers (`Shift+Click` to add, `Right-Click` to remove).
+- **VNA Formats, Multi-Channel Views, Independent Log X & Manual Y-Scale**: LogMag, LinearMag, Phase, Unwrapped Phase, VSWR, Return Loss, and Group Delay, with per-format/per-channel Auto/Manual Y-axis limits, an independent **Log X** toggle (default OFF on VNA, default ON on LCR — decoupled from sweep spacing so linear, pseudo-log, or imported Touchstone data can be viewed on either Linear or Log frequency axes), and up to 4 synchronized markers (`Shift+Click` to add, `Right-Click` to remove). The **Ch View** selector offers `Single (Active Ch)`, `Overlay (Active Span)`, `Overlay (Full Span)` (including multi-channel Smith Chart overlays), and `Split Grid (Multi-Ch)` (2-row or 2x2 independent channel plots, each respecting its own `Log X` setting).
 - **Impedance / LCR Topologies**: **S11 Reflection** ($Z = Z_0\frac{1+S_{11}}{1-S_{11}}$), **S21 Series-Thru** ($Z = 2Z_0\frac{1-S_{21}}{S_{21}}$, high-$Z$), and **S21 Shunt-Thru** ($Z = \frac{Z_0}{2}\frac{S_{21}}{1-S_{21}}$, milliohm low-$Z$), extracting Series/Parallel R, X, L, C, $Q$, $D$, and **Self-Resonant Frequency (SRF)**.
 - **TDR & Interactive Time Domain Gating**: Impulse, Step, and Bandpass envelope responses with velocity factor VF; drag the green (Bandpass) or red (Notch) gate handles directly on the TDR plot to isolate or remove reflections in real time.
 
@@ -155,8 +167,9 @@ The exact closed-form solver accounts for both Left fixture source match $L_{22}
 
 ## 8. File I/O & MCP Server
 
-- **Touchstone / CSV / PNG / `.cal` v2**: Imported Touchstone files automatically apply `# ... R <Z0>` and set `skipCalibration = true` to prevent double-calibration. `.cal` v2 files persist raw SOLT standards, active Cal Kit definitions (including inline Data-Based tables), Thru $S_{11}$, and solved TRL error boxes in a single file while remaining backward-compatible with `.cal` v1.
-- **MCP Server (`NanoLiteVNA_MCP.exe`)**: Exposes 19 JSON-RPC 2.0 tools over stdio (`list_ports`, `connect`, `disconnect`, `get_status`, `set_ifbw`, `sweep`, `get_trace`, `capture_calibration`, `configure_calibration`, `configure_cal_kit`, `configure_trl`, `save_calibration`, `load_calibration`, `measure_impedance`, `compute_tdr`, `configure_time_gate`, `import_touchstone`, `export_touchstone`, `export_csv`). See `docs/MCP_SERVER.md` for client setup examples.
+- **Setup & Calibrated State Save / Recall (`.vnas.json` / `.vnacal.json`)**: **Save Setup (with Cal) (`Ctrl+S`)** and **Recall Setup (`Ctrl+O`)** persist all 4 channels' sweep, display, Y-scale, Log X, Time Gate, marker, and **full calibrated states (SOLT + Thru S11 + Cal Kit + inline Data-Based tables + Port Extension + solved TRL)** in one file so you can recall a calibrated bench setup without re-calibrating with physical standards. Dedicated **Save / Recall Calibration State Only (All Ch, `.vnacal.json`)** lets you save or swap all 4 channels' calibrations (including extracting calibration from a full `.vnas.json`) while keeping current display/gate/marker settings intact. Four **Quick State Slots (1–4)** and automatic **Restore Last Session on Startup** (`%APPDATA%\NanoLiteVNA\last_state.vnas.json`) are also built in.
+- **Touchstone / CSV / PNG / Single-Channel `.cal` v2**: Imported Touchstone files automatically apply `# ... R <Z0>` and set `skipCalibration = true` to prevent double-calibration. Single-channel `.cal` v2 files persist the active channel's raw SOLT standards, Cal Kit definitions, Thru $S_{11}$, and solved TRL error boxes while remaining backward-compatible with `.cal` v1.
+- **MCP Server (`NanoLiteVNA_MCP.exe`)**: Exposes 22 JSON-RPC 2.0 tools over stdio (`list_ports`, `connect`, `disconnect`, `get_status`, `configure_channel`, `set_ifbw`, `sweep`, `get_trace`, `capture_calibration`, `configure_calibration`, `configure_cal_kit`, `configure_trl`, `save_calibration`, `load_calibration`, `measure_impedance`, `compute_tdr`, `configure_time_gate`, `import_touchstone`, `export_touchstone`, `export_csv`, `save_state`, `load_state`) with optional `"channel"` (`1..4`) targeting across all 4 independent VNA channels. See `docs/MCP_SERVER.md` for client setup examples.
 
 ### 8.3 Copyright, License & Third-Party Notices
 

@@ -1,2 +1,42 @@
+#include <winver.h>
+#include "../src/app_version.hpp"
+
+#ifndef NANOLITE_IS_MCP
 app_icon ICON "app_icon.ico"
 1 24 "app.manifest"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION     NANOLITE_VER_YEAR,NANOLITE_VER_MONTH,NANOLITE_VER_DAY,NANOLITE_VER_REV
+ PRODUCTVERSION  NANOLITE_VER_YEAR,NANOLITE_VER_MONTH,NANOLITE_VER_DAY,NANOLITE_VER_REV
+ FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+ FILEFLAGS       0x0L
+ FILEOS          VOS_NT_WINDOWS32
+ FILETYPE        VFT_APP
+ FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Kenichiro Tanaka\0"
+#ifdef NANOLITE_IS_MCP
+            VALUE "FileDescription",  "NanoLite VNA Suite MCP Server\0"
+            VALUE "InternalName",     "NanoLiteVNA_MCP\0"
+            VALUE "OriginalFilename", "NanoLiteVNA_MCP.exe\0"
+#else
+            VALUE "FileDescription",  "NanoLite VNA Suite - VNA & Impedance Analyzer\0"
+            VALUE "InternalName",     "NanoLiteVNA\0"
+            VALUE "OriginalFilename", "NanoLiteVNA.exe\0"
+#endif
+            VALUE "FileVersion",      NANOLITE_VERSION_DISPLAY "\0"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Kenichiro Tanaka (MIT License)\0"
+            VALUE "ProductName",      "NanoLite VNA Suite\0"
+            VALUE "ProductVersion",   NANOLITE_VERSION_DISPLAY "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

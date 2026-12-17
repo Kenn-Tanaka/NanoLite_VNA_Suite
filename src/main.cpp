@@ -18,7 +18,7 @@ public:
             }
         }
 
-        auto* frame = new MainFrame(tr(StrId::AppTitle));
+        auto* frame = new MainFrame(tr(StrId::AppTitle), smokeTest_);
         if (smokeTest_) {
             frame->loadSyntheticDemoForTest();
             frame->applyLanguage(Lang::EN);

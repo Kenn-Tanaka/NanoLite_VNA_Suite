@@ -227,7 +227,7 @@ std::vector<AxisTick> generateLogAxisTicks(double minVal, double maxVal) {
         return ticks;
     }
     const double lo = std::max(1e-9, minVal);
-    const double hi = std::max(lo * 1.001, maxVal);
+    const double hi = (maxVal > lo * (1.0 + 1e-9)) ? maxVal : (lo * 1.001);
     const int p0 = static_cast<int>(std::floor(std::log10(lo)));
     const int p1 = std::min(p0 + 12, static_cast<int>(std::ceil(std::log10(hi))));
 
@@ -278,17 +278,19 @@ std::vector<AxisTick> generateLogAxisTicks(double minVal, double maxVal) {
     }
 
     if (labeledCount < 2) {
-        ticks.clear();
-        AxisTick tLo;
-        tLo.value = lo;
-        tLo.label = formatLogAxisTick(lo);
-        tLo.major = true;
-        AxisTick tHi;
-        tHi.value = hi;
-        tHi.label = formatLogAxisTick(hi);
-        tHi.major = true;
-        ticks.push_back(std::move(tLo));
-        ticks.push_back(std::move(tHi));
+        ticks = generateLinearAxisTicks(lo, hi, {6, false});
+        if (ticks.empty()) {
+            AxisTick tLo;
+            tLo.value = lo;
+            tLo.label = formatMarkerValue(lo, false, hi - lo, false);
+            tLo.major = true;
+            AxisTick tHi;
+            tHi.value = hi;
+            tHi.label = formatMarkerValue(hi, false, hi - lo, false);
+            tHi.major = true;
+            ticks.push_back(std::move(tLo));
+            ticks.push_back(std::move(tHi));
+        }
     }
 
     return ticks;
@@ -302,7 +304,9 @@ std::string formatMarkerValue(
     if (!std::isfinite(val)) {
         return "-";
     }
-    if (!isLog) {
+    const bool narrowLogSpan =
+        isLog && val > 0.0 && axisSpan > 0.0 && std::isfinite(axisSpan) && (axisSpan < val * 0.25);
+    if (!isLog || narrowLogSpan) {
         const double zeroTol = (axisSpan > 0.0 && std::isfinite(axisSpan)) ? axisSpan * 1e-9 : 1e-12;
         if (std::abs(val) <= zeroTol) {
             return "0";
@@ -322,7 +326,7 @@ std::string formatMarkerValue(
         } else {
             decimals = (absVal >= 100.0) ? 2 : 3;
         }
-        if (absVal >= 1000.0 && decimals > 2) {
+        if (absVal >= 1000.0 && decimals > 2 && (!narrowLogSpan || axisSpan >= 1.0)) {
             decimals = 2;
         }
         return formatFixedNormalized(val, decimals);

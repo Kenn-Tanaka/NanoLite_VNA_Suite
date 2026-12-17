@@ -669,6 +669,164 @@ bool CalibrationData::loadFromFile(const std::string& path, std::string& err) {
     return true;
 }
 
+JsonValue CalibrationData::toJson() const {
+    JsonValue obj = JsonValue::makeObject();
+    obj.set("enabled", enabled);
+    obj.set("port_extension_ps", std::isfinite(portExtensionPs) ? portExtensionPs : 0.0);
+
+    JsonValue flags = JsonValue::makeObject();
+    flags.set("open", hasOpen);
+    flags.set("short", hasShort);
+    flags.set("load", hasLoad);
+    flags.set("iso", hasIso);
+    flags.set("thru", hasThru);
+    flags.set("thru_s11", hasThruS11 && thruS11Raw.size() == freqHz.size() && !freqHz.empty());
+    obj.set("flags", std::move(flags));
+
+    if (!calKit.isAllIdeal() || calKit.name != "Ideal" || calKit.enhancedResponse ||
+        calKit.selectedGender != ConnectorSex::None || std::abs(calKit.refZ0Ohm - 50.0) > 1e-9) {
+        obj.set("cal_kit", calKit.toJson(true));
+    }
+    if (trl.enabled || trl.solved || trl.hasThru || trl.hasReflect1 || trl.hasReflect2 ||
+        !trl.lines.empty() || trl.hasMatch || trl.hasDutForward) {
+        obj.set("trl", trl.toJson());
+    }
+    if (!freqHz.empty()) {
+        JsonValue rows = JsonValue::makeArray();
+        for (size_t i = 0; i < freqHz.size(); ++i) {
+            const Complex o = (hasOpen && i < openRaw.size()) ? openRaw[i] : Complex(0.0, 0.0);
+            const Complex s = (hasShort && i < shortRaw.size()) ? shortRaw[i] : Complex(0.0, 0.0);
+            const Complex l = (hasLoad && i < loadRaw.size()) ? loadRaw[i] : Complex(0.0, 0.0);
+            const Complex iso = (hasIso && i < isoRaw.size()) ? isoRaw[i] : Complex(0.0, 0.0);
+            const Complex t = (hasThru && i < thruRaw.size()) ? thruRaw[i] : Complex(0.0, 0.0);
+            JsonValue row = JsonValue::makeArray();
+            row.push(freqHz[i]);
+            row.push(o.real());
+            row.push(o.imag());
+            row.push(s.real());
+            row.push(s.imag());
+            row.push(l.real());
+            row.push(l.imag());
+            row.push(iso.real());
+            row.push(iso.imag());
+            row.push(t.real());
+            row.push(t.imag());
+            rows.push(std::move(row));
+        }
+        obj.set("solt_rows", std::move(rows));
+
+        if (hasThruS11 && thruS11Raw.size() == freqHz.size()) {
+            JsonValue t11 = JsonValue::makeArray();
+            for (const auto& c : thruS11Raw) {
+                JsonValue pair = JsonValue::makeArray();
+                pair.push(c.real());
+                pair.push(c.imag());
+                t11.push(std::move(pair));
+            }
+            obj.set("thru_s11_raw", std::move(t11));
+        }
+    }
+    return obj;
+}
+
+bool CalibrationData::fromJson(const JsonValue& j, const std::string& baseDirUtf8, std::string& err) {
+    if (!j.isObject()) {
+        err = "Calibration JSON must be an object.";
+        return false;
+    }
+
+    CalibrationData tmp;
+    if (const auto* v = j.find("enabled"); v && v->isBool()) {
+        tmp.enabled = v->asBool(true);
+    }
+    if (const auto* v = j.find("port_extension_ps"); v && v->isNumber()) {
+        double ext = v->asDouble(0.0);
+        if (std::isfinite(ext)) {
+            tmp.portExtensionPs = std::clamp(ext, -1e6, 1e6);
+        }
+    }
+    if (const auto* fl = j.find("flags"); fl && fl->isObject()) {
+        if (const auto* v = fl->find("open"); v && v->isBool()) tmp.hasOpen = v->asBool(false);
+        if (const auto* v = fl->find("short"); v && v->isBool()) tmp.hasShort = v->asBool(false);
+        if (const auto* v = fl->find("load"); v && v->isBool()) tmp.hasLoad = v->asBool(false);
+        if (const auto* v = fl->find("iso"); v && v->isBool()) tmp.hasIso = v->asBool(false);
+        if (const auto* v = fl->find("thru"); v && v->isBool()) tmp.hasThru = v->asBool(false);
+        if (const auto* v = fl->find("thru_s11"); v && v->isBool()) tmp.hasThruS11 = v->asBool(false);
+    }
+    if (const auto* ck = j.find("cal_kit"); ck && ck->isObject()) {
+        if (!tmp.calKit.fromJson(*ck, baseDirUtf8, err)) {
+            return false;
+        }
+    }
+    if (const auto* tr = j.find("trl"); tr && tr->isObject()) {
+        if (!tmp.trl.fromJson(*tr, err)) {
+            return false;
+        }
+    }
+    if (const auto* rows = j.find("solt_rows"); rows && rows->isArray()) {
+        const auto& arr = rows->asArray();
+        tmp.freqHz.reserve(arr.size());
+        tmp.openRaw.reserve(arr.size());
+        tmp.shortRaw.reserve(arr.size());
+        tmp.loadRaw.reserve(arr.size());
+        tmp.isoRaw.reserve(arr.size());
+        tmp.thruRaw.reserve(arr.size());
+        for (const auto& item : arr) {
+            if (!item.isArray() || item.asArray().size() < 11) {
+                err = "Invalid calibration SOLT row (expected 11 numeric entries).";
+                return false;
+            }
+            const auto& r = item.asArray();
+            double f = r[0].asDouble(0.0);
+            if (!std::isfinite(f) || f <= 0.0) {
+                err = "Invalid frequency in calibration SOLT row.";
+                return false;
+            }
+            auto safeVal = [&](size_t idx) {
+                double val = r[idx].asDouble(0.0);
+                return std::isfinite(val) ? val : 0.0;
+            };
+            tmp.freqHz.push_back(f);
+            tmp.openRaw.emplace_back(safeVal(1), safeVal(2));
+            tmp.shortRaw.emplace_back(safeVal(3), safeVal(4));
+            tmp.loadRaw.emplace_back(safeVal(5), safeVal(6));
+            tmp.isoRaw.emplace_back(safeVal(7), safeVal(8));
+            tmp.thruRaw.emplace_back(safeVal(9), safeVal(10));
+        }
+    }
+
+    if (tmp.freqHz.empty()) {
+        tmp.hasOpen = false;
+        tmp.hasShort = false;
+        tmp.hasLoad = false;
+        tmp.hasIso = false;
+        tmp.hasThru = false;
+        tmp.hasThruS11 = false;
+    } else if (const auto* t11 = j.find("thru_s11_raw"); t11 && t11->isArray()) {
+        const auto& arr = t11->asArray();
+        if (arr.size() == tmp.freqHz.size()) {
+            tmp.thruS11Raw.reserve(arr.size());
+            for (const auto& pair : arr) {
+                if (pair.isArray() && pair.asArray().size() >= 2) {
+                    double re = pair.asArray()[0].asDouble(0.0);
+                    double im = pair.asArray()[1].asDouble(0.0);
+                    tmp.thruS11Raw.emplace_back(std::isfinite(re) ? re : 0.0, std::isfinite(im) ? im : 0.0);
+                } else {
+                    tmp.thruS11Raw.emplace_back(0.0, 0.0);
+                }
+            }
+            tmp.hasThruS11 = true;
+        } else {
+            tmp.hasThruS11 = false;
+        }
+    } else {
+        tmp.hasThruS11 = false;
+    }
+
+    *this = std::move(tmp);
+    return true;
+}
+
 std::vector<double> computeVnaTrace(
     const std::vector<double>& freqs,
     const std::vector<Complex>& s,
@@ -873,7 +1031,7 @@ TdrResult computeTdr(
         uniformS.resize(n);
         for (size_t i = 0; i < n; ++i) {
             double f = freqHz.front() + df * static_cast<double>(i);
-            uniformS[i] = interpComplex(freqHz, s11, f);
+            uniformS[i] = interpComplexPolarUnwrapped(freqHz, s11, f);
         }
         sPtr = &uniformS;
     }
@@ -1027,12 +1185,12 @@ std::vector<Complex> applyTimeDomainGate(
     for (size_t i = 0; i < n; ++i) {
         double f = freqHz.front() + dfAvg * static_cast<double>(i);
         uniFreq[i] = f;
-        uniS[i] = interpComplex(freqHz, s, f);
+        uniS[i] = interpComplexPolarUnwrapped(freqHz, s, f);
     }
     std::vector<Complex> uniGated = applyGateOnUniformGrid(uniFreq, uniS, tStart, tStop, cfg);
     std::vector<Complex> out(n);
     for (size_t i = 0; i < n; ++i) {
-        out[i] = interpComplex(uniFreq, uniGated, freqHz[i]);
+        out[i] = interpComplexPolarUnwrapped(uniFreq, uniGated, freqHz[i]);
     }
     return out;
 }

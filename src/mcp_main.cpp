@@ -1,4 +1,5 @@
 #include "mcp_server.hpp"
+#include "app_version.hpp"
 
 #include <cctype>
 #include <cstdlib>
@@ -26,7 +27,14 @@ bool startsWithCaseInsensitive(const std::string& s, const std::string& prefix) 
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        std::string arg(argv[i]);
+        if (arg == "--version" || arg == "-v") {
+            std::cout << "NanoLiteVNA_MCP " << vna::kAppVersionDisplay << '\n';
+            return 0;
+        }
+    }
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);

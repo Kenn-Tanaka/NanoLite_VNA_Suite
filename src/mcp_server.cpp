@@ -1,4 +1,5 @@
 #include "mcp_server.hpp"
+#include "app_version.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -47,6 +48,10 @@ JsonValue propDef(const std::string& type, const std::string& desc) {
     p.set("type", type);
     p.set("description", desc);
     return p;
+}
+
+JsonValue propChannelDef() {
+    return propDef("integer", "Optional VNA channel number (1..4). Omit to operate on the active channel.");
 }
 
 JsonValue propEnum(const std::string& type, const std::string& desc, const std::vector<const char*>& values) {
@@ -100,6 +105,73 @@ bool getBoolArg(const JsonValue& args, const std::string& key, bool def) {
 std::string getStringArg(const JsonValue& args, const std::string& key, const std::string& def = "") {
     const JsonValue* v = args.find(key);
     return (v && v->isString()) ? v->asString() : def;
+}
+
+const char* sweepSpacingToStr(SweepSpacing spacing) {
+    return (spacing == SweepSpacing::Log) ? "log" : "linear";
+}
+
+bool tryParseSweepSpacingArg(const JsonValue& args, SweepSpacing& inOutSpacing, std::string& outErr) {
+    const JsonValue* v = args.find("spacing");
+    if (v == nullptr || v->isNull()) {
+        return true;
+    }
+    if (!v->isString()) {
+        outErr = "Invalid 'spacing' (expected 'linear' or 'log').";
+        return false;
+    }
+    const std::string s = toLowerCopy(v->asString());
+    if (s == "linear" || s == "lin") {
+        inOutSpacing = SweepSpacing::Linear;
+        return true;
+    }
+    if (s == "log" || s == "pseudo_log" || s == "logarithmic") {
+        inOutSpacing = SweepSpacing::Log;
+        return true;
+    }
+    outErr = "Invalid 'spacing': " + v->asString() + " (expected 'linear' or 'log').";
+    return false;
+}
+
+bool tryParseChannelString(const std::string& raw, int& outZeroBased) {
+    std::string k = toLowerCopy(raw);
+    if (k.rfind("ch", 0) == 0) {
+        k = k.substr(2);
+    }
+    if (k.size() == 1 && k[0] >= '1' && k[0] < ('1' + kMaxChannels)) {
+        outZeroBased = static_cast<int>(k[0] - '1');
+        return true;
+    }
+    return false;
+}
+
+bool tryParseChannelJsonValue(const JsonValue& v, int& outZeroBased) {
+    if (v.isNumber()) {
+        double d = v.asDouble(-1.0);
+        int iv = static_cast<int>(std::llround(d));
+        if (std::abs(d - static_cast<double>(iv)) < 1e-9 && iv >= 1 && iv <= kMaxChannels) {
+            outZeroBased = iv - 1;
+            return true;
+        }
+        return false;
+    }
+    if (v.isString()) {
+        return tryParseChannelString(v.asString(), outZeroBased);
+    }
+    return false;
+}
+
+std::string resolveSParamArg(const JsonValue& args) {
+    if (const JsonValue* sp = args.find("s_param"); sp && sp->isString()) {
+        return toLowerCopy(sp->asString());
+    }
+    if (const JsonValue* ch = args.find("channel"); ch && ch->isString()) {
+        int dummy = 0;
+        if (!tryParseChannelString(ch->asString(), dummy)) {
+            return toLowerCopy(ch->asString());
+        }
+    }
+    return "s11";
 }
 
 std::vector<size_t> sampleIndices(size_t total, int maxSamples) {
@@ -178,6 +250,12 @@ bool parseWindowType(const std::string& s, WindowType& out) {
 
 }  // namespace
 
+McpServer::McpServer() {
+    for (int i = 0; i < kMaxChannels; ++i) {
+        channels_[i].resetToDefault(101, i == 0);
+    }
+}
+
 McpServer::~McpServer() {
     disconnectDevice();
 }
@@ -186,12 +264,73 @@ void McpServer::disconnectDevice() {
     if (device_.isConnected()) {
         device_.disconnect();
     }
+    hardwareIfbwHz_ = 0;
+    hardwareIfbwInitialized_ = false;
 }
 
-void McpServer::recomputeSweep() {
-    if (currentSweep_.empty()) return;
-    calData_.apply(currentSweep_, z0_);
-    applyTimeDomainGate(currentSweep_, gateCfg_);
+bool McpServer::resolveChannelArg(
+    const JsonValue& args,
+    int& outIdx,
+    std::string& outErr,
+    bool allowStringSParamOnChannelKey) const {
+    if (const JsonValue* vc = args.find("vna_channel"); vc != nullptr && !vc->isNull()) {
+        if (!tryParseChannelJsonValue(*vc, outIdx)) {
+            outErr = "Invalid 'vna_channel' (expected integer 1.." + std::to_string(kMaxChannels) + ").";
+            return false;
+        }
+        return true;
+    }
+    if (const JsonValue* ch = args.find("channel"); ch != nullptr && !ch->isNull()) {
+        if (allowStringSParamOnChannelKey && ch->isString()) {
+            int parsed = 0;
+            if (tryParseChannelString(ch->asString(), parsed)) {
+                outIdx = parsed;
+                return true;
+            }
+            // String like "s11"/"s21" (or invalid s_param handled by caller) -> use active VNA channel
+            outIdx = activeChannel_;
+            return true;
+        }
+        if (!tryParseChannelJsonValue(*ch, outIdx)) {
+            outErr = "Invalid 'channel' (expected integer 1.." + std::to_string(kMaxChannels) + ").";
+            return false;
+        }
+        return true;
+    }
+    outIdx = activeChannel_;
+    return true;
+}
+
+JsonValue McpServer::buildChannelsOverviewJson() const {
+    JsonValue arr = JsonValue::makeArray();
+    for (int i = 0; i < kMaxChannels; ++i) {
+        const auto& c = channels_[i];
+        JsonValue o = JsonValue::makeObject();
+        o.set("channel", i + 1);
+        o.set("name", channelShortName(i));
+        o.set("active", i == activeChannel_);
+        o.set("sweep_enabled", c.sweepEnabled);
+        o.set("configured_start_mhz", c.startMHz);
+        o.set("configured_stop_mhz", c.stopMHz);
+        o.set("configured_points", c.points);
+        o.set("averages", c.averages);
+        o.set("ifbw_hz", c.ifbwHz);
+        o.set("sweep_spacing", sweepSpacingToStr(c.sweepSpacing));
+        o.set("z0_ohm", c.z0Ohm);
+        o.set("sweep_points", c.currentSweep.size());
+        if (!c.currentSweep.empty()) {
+            o.set("sweep_start_mhz", c.currentSweep.freqHz.front() / 1e6);
+            o.set("sweep_stop_mhz", c.currentSweep.freqHz.back() / 1e6);
+        }
+        o.set("cal_enabled", c.calData.enabled);
+        o.set("ready_1port", c.calData.canApply1Port());
+        o.set("ready_2port", c.calData.canApply2Port());
+        o.set("ready_trl", c.calData.canApplyTrl());
+        o.set("cal_kit_name", c.calData.calKit.name);
+        o.set("time_gate_enabled", c.gateCfg.enabled);
+        arr.push(std::move(o));
+    }
+    return arr;
 }
 
 std::optional<std::string> McpServer::handleJsonRpcLine(const std::string& line) {
@@ -232,16 +371,16 @@ std::optional<std::string> McpServer::handleJsonRpcLine(const std::string& line)
 
         JsonValue info = JsonValue::makeObject();
         info.set("name", "nanolite-vna-mcp");
-        info.set("version", "1.1.0");
+        info.set("version", kAppVersion);
 
         JsonValue res = JsonValue::makeObject();
         res.set("protocolVersion", chosenProto);
         res.set("capabilities", std::move(caps));
         res.set("serverInfo", std::move(info));
         res.set("instructions",
-                "Controls NanoVNA V2, LiteVNA, and NanoVNA-H/H4 hardware for S-parameter sweeps, IFBW control, "
-                "Keysight/NanoVNA-Saver Cal Kit & Data-Based SOLT calibration, TRL/Multiline TRL de-embedding, "
-                "LCR/SRF impedance analysis, TDR, Time Domain Gating, and Touchstone/CSV I/O.");
+                "Controls NanoVNA V2, LiteVNA, and NanoVNA-H/H4 hardware across 4 independent VNA channels (Ch1..Ch4) "
+                "for S-parameter sweeps, IFBW control, Keysight/NanoVNA-Saver Cal Kit & Data-Based SOLT calibration, "
+                "TRL/Multiline TRL de-embedding, LCR/SRF impedance analysis, TDR, Time Domain Gating, and Touchstone/CSV I/O.");
         return serializeJson(makeSuccessResponse(id, std::move(res)));
     }
 
@@ -293,58 +432,85 @@ JsonValue McpServer::buildToolsList() const {
     }
 
     list.push(makeToolDef("disconnect", "Disconnect the currently connected VNA device and resume its standalone LCD sweep.", JsonValue::makeObject()));
-    list.push(makeToolDef("get_status", "Return connection status, firmware info, IFBW, calibration status, time-gate config, and current sweep size.", JsonValue::makeObject()));
 
     {
         JsonValue p = JsonValue::makeObject();
-        p.set("ifbw_hz", propDef("integer", "IF bandwidth in Hz (e.g. 4000, 2000, 1000, 400, 200, 100, 50). Use 0 for Auto (device default)."));
-        list.push(makeToolDef("set_ifbw", "Set hardware IFBW (LiteVNA/V2 register 0x40; NanoVNA-H v1.x bandwidth command).", std::move(p), {"ifbw_hz"}));
+        p.set("channel", propChannelDef());
+        list.push(makeToolDef("get_status", "Return connection status, firmware info, active channel, per-channel IFBW/calibration/time-gate config, and overview of all 4 channels.", std::move(p)));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propDef("integer", "Target VNA channel number (1..4). Defaults to active channel."));
+        p.set("select", propDef("boolean", "If true, make 'channel' the active channel (defaults to true when copy_from and reset are omitted)."));
+        p.set("sweep_enabled", propDef("boolean", "Enable/disable inclusion of 'channel' in multi-channel sweep rotation."));
+        p.set("spacing", propEnum("string", "Sweep frequency spacing ('linear' or 'log' for pseudo-logarithmic sub-band sweep).", {"linear", "log"}));
+        p.set("copy_from", propDef("integer", "Optional source channel (1..4) to copy sweep/gate settings (and optionally calibration/data) from."));
+        p.set("include_calibration", propDef("boolean", "When copy_from is set, also copy SOLT/CalKit/TRL calibration (default true)."));
+        p.set("include_measurement", propDef("boolean", "When copy_from is set, also copy measured sweep and reference data (default false)."));
+        p.set("reset", propDef("boolean", "If true, reset 'channel' to default uncalibrated state."));
+        list.push(makeToolDef("configure_channel", "Select active VNA channel (1..4), copy settings/calibration between channels, reset a channel, or query all 4 channels.", std::move(p)));
+    }
+
+    {
+        JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
+        p.set("ifbw_hz", propDef("integer", "IF bandwidth in Hz (e.g. 4000, 2000, 1000, 400, 200, 100, 50). Use 0 for Auto (device default)."));
+        list.push(makeToolDef("set_ifbw", "Set hardware IFBW (LiteVNA/V2 register 0x40; NanoVNA-H v1.x bandwidth command) and store it on the target channel.", std::move(p), {"ifbw_hz"}));
+    }
+
+    {
+        JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("start_mhz", propDef("number", "Start frequency in MHz (e.g. 1.0)."));
         p.set("stop_mhz", propDef("number", "Stop frequency in MHz (e.g. 150.0, up to 6300+ on LiteVNA)."));
         p.set("points", propDef("integer", "Number of frequency points (2..4001, default 101)."));
         p.set("averages", propDef("integer", "Software/per-point averages (1..100, default 1)."));
         p.set("ifbw_hz", propDef("integer", "Optional IFBW in Hz (0 = Auto) applied before sweeping."));
+        p.set("spacing", propEnum("string", "Optional sweep spacing ('linear' or 'log' for pseudo-logarithmic sub-band sweep; defaults to channel setting).", {"linear", "log"}));
         p.set("z0_ohm", propDef("number", "Optional reference impedance Z0 in Ohms (default 50)."));
         p.set("max_samples", propDef("integer", "Max uniformly sampled data rows in response (default 21). Use get_trace/export for full resolution."));
-        list.push(makeToolDef("sweep", "Execute an S11/S21 VNA sweep, apply active calibration and time-domain gate, and return summary plus sampled points.", std::move(p), {"start_mhz", "stop_mhz"}));
+        list.push(makeToolDef("sweep", "Execute an S11/S21 VNA sweep on the target channel, apply its calibration and time-domain gate, and return summary plus sampled points.", std::move(p), {"start_mhz", "stop_mhz"}));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
-        p.set("channel", propEnum("string", "S-parameter channel.", {"s11", "s21"}));
+        p.set("vna_channel", propChannelDef());
+        p.set("s_param", propEnum("string", "S-parameter trace ('s11' or 's21').", {"s11", "s21"}));
+        p.set("channel", propDef("string", "Backward-compatible S-parameter ('s11'/'s21') or VNA channel ('1'..'4')."));
         p.set("format", propEnum("string", "Trace format.", {"log_mag", "linear_mag", "phase_deg", "unwrapped_phase_deg", "vswr", "return_loss", "group_delay_ns"}));
         p.set("ungated", propDef("boolean", "If true, read calibrated ungated trace instead of gated trace (default false)."));
         p.set("query_freq_mhz", propDef("number", "Optional frequency in MHz to look up the nearest point."));
         p.set("max_points", propDef("integer", "Max sampled points to return (default 51)."));
-        list.push(makeToolDef("get_trace", "Compute formatted S11/S21 trace values (LogMag, VSWR, Phase, Group Delay, etc.) from current sweep data.", std::move(p)));
+        list.push(makeToolDef("get_trace", "Compute formatted S11/S21 trace values (LogMag, VSWR, Phase, Group Delay, etc.) from the target channel's sweep data.", std::move(p)));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("standard", propEnum("string", "Calibration standard to capture.", {"open", "short", "load", "isolation", "thru"}));
-        p.set("start_mhz", propDef("number", "Optional start frequency MHz (defaults to current sweep settings)."));
+        p.set("start_mhz", propDef("number", "Optional start frequency MHz (defaults to target channel sweep settings)."));
         p.set("stop_mhz", propDef("number", "Optional stop frequency MHz."));
         p.set("points", propDef("integer", "Optional sweep points (2..4001)."));
         p.set("averages", propDef("integer", "Optional averages (1..100)."));
         p.set("ifbw_hz", propDef("integer", "Optional IFBW in Hz."));
-        list.push(makeToolDef("capture_calibration", "Sweep and store a SOLT calibration standard ('open','short','load','isolation','thru').", std::move(p), {"standard"}));
+        p.set("spacing", propEnum("string", "Optional sweep spacing ('linear' or 'log'; defaults to channel setting).", {"linear", "log"}));
+        list.push(makeToolDef("capture_calibration", "Sweep and store a SOLT calibration standard ('open','short','load','isolation','thru') on the target channel.", std::move(p), {"standard"}));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("enabled", propDef("boolean", "Enable/disable SOLT calibration application."));
         p.set("port_extension_ps", propDef("number", "Electrical port extension in picoseconds."));
         p.set("z0_ohm", propDef("number", "Reference impedance Z0 in Ohms (> 0)."));
-        p.set("reset", propDef("boolean", "If true, clear all stored calibration standards."));
-        list.push(makeToolDef("configure_calibration", "Configure calibration enable flag, port extension (ps), reference Z0, or reset calibration.", std::move(p)));
+        p.set("reset", propDef("boolean", "If true, clear all stored calibration standards on the target channel."));
+        list.push(makeToolDef("configure_calibration", "Configure calibration enable flag, port extension (ps), reference Z0, or reset calibration on the target channel.", std::move(p)));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("preset", propEnum("string", "Optional built-in calibration kit preset.", {"ideal", "85031B", "85032F", "85033E"}));
         p.set("load_path", propDef("string", "Optional .calkit.json / .ck calibration kit file path to load."));
         p.set("save_path", propDef("string", "Optional .calkit.json output path to save current calibration kit."));
@@ -370,11 +536,12 @@ JsonValue McpServer::buildToolsList() const {
         p.set("data_file", propDef("string", "Touchstone .s1p/.s2p path to set target standard as Data-Based."));
         p.set("register_current_sweep", propDef("boolean", "If true, register current calibrated sweep as Data-Based table for target standard."));
         p.set("export_standard_path", propDef("string", "Optional .s1p/.s2p path to export target standard's Data-Based table."));
-        list.push(makeToolDef("configure_cal_kit", "Load/save Keysight/NanoVNA-Saver calibration kit definitions (.calkit.json), select presets (85031B, 85032F, 85033E), edit polynomial/offset parameters, or register Touchstone/measured Data-Based standards.", std::move(p)));
+        list.push(makeToolDef("configure_cal_kit", "Load/save Keysight/NanoVNA-Saver calibration kit definitions (.calkit.json), select presets (85031B, 85032F, 85033E), edit polynomial/offset parameters, or register Touchstone/measured Data-Based standards on the target channel.", std::move(p)));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("reset", propDef("boolean", "If true, clear all TRL standards and solved error boxes."));
         p.set("enabled", propDef("boolean", "Enable/disable TRL de-embedding."));
         p.set("tier_mode", propEnum("string", "Tier-2 after SOLT (recommended for 3-receiver VNA) or Tier-1 direct.", {"tier2_after_solt", "tier1_direct"}));
@@ -389,72 +556,95 @@ JsonValue McpServer::buildToolsList() const {
         p.set("line_delay_ps", propDef("number", "Estimated one-way extra delay in ps when adding a Line standard."));
         p.set("solve", propDef("boolean", "If true, run 8-term TRL / Multiline TRL / TRM solver and enable TRL."));
         p.set("export_full_2port_path", propDef("string", "Optional .s2p output path to export full de-embedded 2x2 S-parameters."));
-        list.push(makeToolDef("configure_trl", "Configure, capture/import standards, solve 8-term TRL / Multiline TRL / TRM error boxes, and perform 1-Port, Symmetric 2-Port, or Forward+Reverse Full 2-Port de-embedding.", std::move(p)));
+        list.push(makeToolDef("configure_trl", "Configure, capture/import standards, solve 8-term TRL / Multiline TRL / TRM error boxes, and perform 1-Port, Symmetric 2-Port, or Forward+Reverse Full 2-Port de-embedding on the target channel.", std::move(p)));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("path", propDef("string", "Output .cal file path."));
-        list.push(makeToolDef("save_calibration", "Save current SOLT calibration data to a .cal file.", std::move(p), {"path"}));
+        list.push(makeToolDef("save_calibration", "Save the target channel's SOLT/CalKit/TRL calibration data to a .cal file.", std::move(p), {"path"}));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("path", propDef("string", "Input .cal file path."));
-        list.push(makeToolDef("load_calibration", "Load SOLT calibration data from a .cal file and re-apply to current sweep.", std::move(p), {"path"}));
+        list.push(makeToolDef("load_calibration", "Load SOLT/CalKit/TRL calibration data from a .cal file into the target channel and re-apply to its sweep.", std::move(p), {"path"}));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("method", propEnum("string", "Impedance extraction topology.", {"s11_reflection", "s21_series_thru", "s21_shunt_thru"}));
         p.set("z0_ohm", propDef("number", "Optional reference impedance Z0 in Ohms."));
         p.set("query_freq_mhz", propDef("number", "Optional frequency in MHz for detailed LCR readout at nearest point."));
         p.set("max_points", propDef("integer", "Max sampled impedance points (default 21)."));
-        list.push(makeToolDef("measure_impedance", "Compute |Z|, Rs/Xs, Ls/Cs, Rp/Xp, Lp/Cp, Q, D, and auto-detect Self-Resonant Frequency (SRF).", std::move(p)));
+        list.push(makeToolDef("measure_impedance", "Compute |Z|, Rs/Xs, Ls/Cs, Rp/Xp, Lp/Cp, Q, D, and auto-detect Self-Resonant Frequency (SRF) on the target channel.", std::move(p)));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("vna_channel", propChannelDef());
+        p.set("s_param", propEnum("string", "TDR source S-parameter ('s11' or 's21').", {"s11", "s21"}));
+        p.set("channel", propDef("string", "Backward-compatible TDR S-parameter ('s11'/'s21') or VNA channel ('1'..'4')."));
         p.set("velocity_factor", propDef("number", "Cable velocity factor (0.05..1.0, default 0.66)."));
         p.set("window", propEnum("string", "FFT window function.", {"hann", "rectangular", "blackman"}));
-        p.set("channel", propEnum("string", "TDR source channel.", {"s11", "s21"}));
         p.set("ungated", propDef("boolean", "Use ungated calibrated data instead of gated data (default false)."));
         p.set("max_points", propDef("integer", "Max sampled TDR points around range (default 31)."));
-        list.push(makeToolDef("compute_tdr", "Compute Time Domain Reflectometry (impulse, step, bandpass envelope) and peak distance/time.", std::move(p)));
+        list.push(makeToolDef("compute_tdr", "Compute Time Domain Reflectometry (impulse, step, bandpass envelope) and peak distance/time on the target channel.", std::move(p)));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("enabled", propDef("boolean", "Enable/disable time-domain gating."));
         p.set("mode", propEnum("string", "Gate type.", {"bandpass", "notch"}));
         p.set("shape", propEnum("string", "Kaiser gate window shape.", {"minimum", "normal", "wide", "maximum"}));
-        p.set("target", propEnum("string", "Channel(s) to gate.", {"s11", "s21", "both"}));
+        p.set("target", propEnum("string", "S-parameter(s) to gate.", {"s11", "s21", "both"}));
         p.set("unit", propEnum("string", "Gate start/stop unit.", {"distance_m", "time_ns"}));
         p.set("start_value", propDef("number", "Gate start in selected unit."));
         p.set("stop_value", propDef("number", "Gate stop in selected unit."));
         p.set("velocity_factor", propDef("number", "Velocity factor (0.05..1.0)."));
         p.set("edge_renormalize", propDef("boolean", "Compensate band-edge attenuation (default true)."));
-        list.push(makeToolDef("configure_time_gate", "Configure and apply Time Domain Gating to the current sweep data.", std::move(p)));
+        list.push(makeToolDef("configure_time_gate", "Configure and apply Time Domain Gating on the target channel.", std::move(p)));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("path", propDef("string", "Path to .s1p or .s2p Touchstone file."));
-        list.push(makeToolDef("import_touchstone", "Import a Touchstone .s1p/.s2p file (without double-calibrating) and update Z0 if specified.", std::move(p), {"path"}));
+        list.push(makeToolDef("import_touchstone", "Import a Touchstone .s1p/.s2p file into the target channel (without double-calibrating) and update its Z0 if specified.", std::move(p), {"path"}));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("path", propDef("string", "Output .s1p or .s2p file path."));
         p.set("format", propEnum("string", "Touchstone export format.", {"s1p", "s2p"}));
-        list.push(makeToolDef("export_touchstone", "Export current sweep (with active calibration/time gate applied) to Touchstone .s1p or .s2p.", std::move(p), {"path"}));
+        list.push(makeToolDef("export_touchstone", "Export the target channel's sweep (with active calibration/time gate applied) to Touchstone .s1p or .s2p.", std::move(p), {"path"}));
     }
 
     {
         JsonValue p = JsonValue::makeObject();
+        p.set("channel", propChannelDef());
         p.set("path", propDef("string", "Output .csv file path."));
         p.set("impedance_method", propEnum("string", "Impedance method for LCR columns.", {"s11_reflection", "s21_series_thru", "s21_shunt_thru"}));
-        list.push(makeToolDef("export_csv", "Export current sweep and impedance/LCR columns to a CSV file.", std::move(p), {"path"}));
+        list.push(makeToolDef("export_csv", "Export the target channel's sweep and impedance/LCR columns to a CSV file.", std::move(p), {"path"}));
+    }
+
+    {
+        JsonValue p = JsonValue::makeObject();
+        p.set("path", propDef("string", "Output .vnas.json or .vnacal.json file path (compatible with GUI Save/Recall Setup)."));
+        p.set("scope", propEnum("string", "What to save: 'full' (all 4 channels settings + calibrations, default), 'calibration_only' (all 4 channels calibrations only), or 'settings_only'.", {"full", "calibration_only", "settings_only"}));
+        list.push(makeToolDef("save_state", "Save all 4 VNA channels' setup and/or calibrated state (SOLT/CalKit/TRL/PortExt) to a GUI-compatible .vnas.json / .vnacal.json file.", std::move(p), {"path"}));
+    }
+
+    {
+        JsonValue p = JsonValue::makeObject();
+        p.set("path", propDef("string", "Input .vnas.json or .vnacal.json file path (saved from GUI or MCP)."));
+        p.set("mode", propEnum("string", "Load mode: 'auto' (follow file scope, default), 'full', 'calibration_only' (extract calibrations only), or 'settings_only'.", {"auto", "full", "calibration_only", "settings_only"}));
+        list.push(makeToolDef("load_state", "Recall all 4 VNA channels' setup and/or calibrated state from a .vnas.json / .vnacal.json file without re-calibrating.", std::move(p), {"path"}));
     }
 
     return list;
@@ -465,7 +655,8 @@ JsonValue McpServer::dispatchTool(const std::string& name, const JsonValue& args
     if (name == "list_ports") return toolListPorts();
     if (name == "connect") return toolConnect(args, isError);
     if (name == "disconnect") return toolDisconnect();
-    if (name == "get_status") return toolGetStatus();
+    if (name == "get_status") return toolGetStatus(args, isError);
+    if (name == "configure_channel") return toolConfigureChannel(args, isError);
     if (name == "set_ifbw") return toolSetIfbw(args, isError);
     if (name == "sweep") return toolSweep(args, isError);
     if (name == "get_trace") return toolGetTrace(args, isError);
@@ -481,6 +672,8 @@ JsonValue McpServer::dispatchTool(const std::string& name, const JsonValue& args
     if (name == "import_touchstone") return toolImportTouchstone(args, isError);
     if (name == "export_touchstone") return toolExportTouchstone(args, isError);
     if (name == "export_csv") return toolExportCsv(args, isError);
+    if (name == "save_state") return toolSaveState(args, isError);
+    if (name == "load_state") return toolLoadState(args, isError);
     isError = true;
     return makeToolError("Unknown tool: " + name);
 }
@@ -528,7 +721,8 @@ JsonValue McpServer::toolConnect(const JsonValue& args, bool& isError) {
         return makeToolError("Failed to connect to " + port + ": " + err);
     }
 
-    currentIfbwHz_ = 0;
+    hardwareIfbwHz_ = 0;
+    hardwareIfbwInitialized_ = false;
     const auto& info = device_.deviceInfo();
     JsonValue res = JsonValue::makeObject();
     res.set("connected", true);
@@ -547,7 +741,8 @@ JsonValue McpServer::toolDisconnect() {
     bool wasConnected = device_.isConnected();
     std::string prevPort = device_.portName();
     device_.disconnect();
-    currentIfbwHz_ = 0;
+    hardwareIfbwHz_ = 0;
+    hardwareIfbwInitialized_ = false;
     JsonValue res = JsonValue::makeObject();
     res.set("disconnected", true);
     res.set("was_connected", wasConnected);
@@ -555,55 +750,132 @@ JsonValue McpServer::toolDisconnect() {
     return res;
 }
 
-JsonValue McpServer::toolGetStatus() {
+JsonValue McpServer::toolGetStatus(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    const auto& ch = channels_[chIdx];
+
     JsonValue res = JsonValue::makeObject();
+    res.set("app_version", kAppVersionDisplay);
     res.set("connected", device_.isConnected());
     if (device_.isConnected()) {
         res.set("port", device_.portName());
         res.set("summary", device_.deviceInfo().summaryString());
         res.set("max_segment_points", device_.deviceInfo().maxSegmentPoints);
     }
-    res.set("ifbw_hz", currentIfbwHz_);
-    res.set("z0_ohm", z0_);
-    res.set("sweep_points", currentSweep_.size());
-    if (!currentSweep_.empty()) {
-        res.set("sweep_start_mhz", currentSweep_.freqHz.front() / 1e6);
-        res.set("sweep_stop_mhz", currentSweep_.freqHz.back() / 1e6);
-        res.set("sweep_skip_calibration", currentSweep_.skipCalibration);
+    res.set("active_channel", activeChannel_ + 1);
+    res.set("channel", chIdx + 1);
+    res.set("ifbw_hz", ch.ifbwHz);
+    res.set("sweep_spacing", sweepSpacingToStr(ch.sweepSpacing));
+    res.set("z0_ohm", ch.z0Ohm);
+    res.set("sweep_points", ch.currentSweep.size());
+    if (!ch.currentSweep.empty()) {
+        res.set("sweep_start_mhz", ch.currentSweep.freqHz.front() / 1e6);
+        res.set("sweep_stop_mhz", ch.currentSweep.freqHz.back() / 1e6);
+        res.set("sweep_skip_calibration", ch.currentSweep.skipCalibration);
     }
     JsonValue cal = JsonValue::makeObject();
-    cal.set("enabled", calData_.enabled);
-    cal.set("open", calData_.hasOpen);
-    cal.set("short", calData_.hasShort);
-    cal.set("load", calData_.hasLoad);
-    cal.set("isolation", calData_.hasIso);
-    cal.set("thru", calData_.hasThru);
-    cal.set("port_extension_ps", calData_.portExtensionPs);
-    cal.set("ready_1port", calData_.canApply1Port());
-    cal.set("ready_2port", calData_.canApply2Port());
-    cal.set("cal_kit_name", calData_.calKit.name);
-    cal.set("cal_kit_gender", connectorSexToString(calData_.calKit.selectedGender));
-    cal.set("enhanced_response", calData_.calKit.enhancedResponse);
-    cal.set("cal_kit_all_ideal", calData_.calKit.isAllIdeal());
+    cal.set("enabled", ch.calData.enabled);
+    cal.set("open", ch.calData.hasOpen);
+    cal.set("short", ch.calData.hasShort);
+    cal.set("load", ch.calData.hasLoad);
+    cal.set("isolation", ch.calData.hasIso);
+    cal.set("thru", ch.calData.hasThru);
+    cal.set("port_extension_ps", ch.calData.portExtensionPs);
+    cal.set("ready_1port", ch.calData.canApply1Port());
+    cal.set("ready_2port", ch.calData.canApply2Port());
+    cal.set("cal_kit_name", ch.calData.calKit.name);
+    cal.set("cal_kit_gender", connectorSexToString(ch.calData.calKit.selectedGender));
+    cal.set("enhanced_response", ch.calData.calKit.enhancedResponse);
+    cal.set("cal_kit_all_ideal", ch.calData.calKit.isAllIdeal());
     res.set("calibration", std::move(cal));
 
     JsonValue trlObj = JsonValue::makeObject();
-    trlObj.set("enabled", calData_.trl.enabled);
-    trlObj.set("solved", calData_.trl.solved);
-    trlObj.set("ready", calData_.canApplyTrl());
-    trlObj.set("tier_mode", calData_.trl.tierMode == TrlTierMode::Tier1Direct ? "tier1_direct" : "tier2_after_solt");
-    trlObj.set("lines_count", calData_.trl.lines.size());
-    trlObj.set("status_summary", calData_.trl.statusSummary);
+    trlObj.set("enabled", ch.calData.trl.enabled);
+    trlObj.set("solved", ch.calData.trl.solved);
+    trlObj.set("ready", ch.calData.canApplyTrl());
+    trlObj.set("tier_mode", ch.calData.trl.tierMode == TrlTierMode::Tier1Direct ? "tier1_direct" : "tier2_after_solt");
+    trlObj.set("lines_count", ch.calData.trl.lines.size());
+    trlObj.set("status_summary", ch.calData.trl.statusSummary);
     res.set("trl", std::move(trlObj));
 
     JsonValue gate = JsonValue::makeObject();
-    gate.set("enabled", gateCfg_.enabled);
-    gate.set("description", describeTimeGate(gateCfg_));
+    gate.set("enabled", ch.gateCfg.enabled);
+    gate.set("description", describeTimeGate(ch.gateCfg));
     res.set("time_gate", std::move(gate));
+    res.set("channels", buildChannelsOverviewJson());
+    return res;
+}
+
+JsonValue McpServer::toolConfigureChannel(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    const bool hasExplicitChannel = (args.find("channel") != nullptr) || (args.find("vna_channel") != nullptr);
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+
+    const bool hasCopyFrom = (args.find("copy_from") != nullptr && !args.find("copy_from")->isNull());
+    const bool doReset = getBoolArg(args, "reset", false);
+
+    if (doReset) {
+        channels_[chIdx].resetToDefault(101, chIdx == 0);
+    }
+
+    if (hasCopyFrom) {
+        int srcIdx = 0;
+        if (!tryParseChannelJsonValue(*args.find("copy_from"), srcIdx)) {
+            isError = true;
+            return makeToolError("Invalid 'copy_from' (expected integer 1.." + std::to_string(kMaxChannels) + ").");
+        }
+        if (srcIdx != chIdx) {
+            const bool incCal = getBoolArg(args, "include_calibration", true);
+            const bool incMeas = getBoolArg(args, "include_measurement", false);
+            const bool keepSweepEn = channels_[chIdx].sweepEnabled;
+            channels_[chIdx].copyFrom(channels_[srcIdx], incCal, incMeas);
+            channels_[chIdx].sweepEnabled = keepSweepEn;
+        }
+    }
+
+    if (const JsonValue* se = args.find("sweep_enabled"); se && se->isBool()) {
+        channels_[chIdx].sweepEnabled = se->asBool();
+    }
+    std::string spacingErr;
+    if (!tryParseSweepSpacingArg(args, channels_[chIdx].sweepSpacing, spacingErr)) {
+        isError = true;
+        return makeToolError(spacingErr);
+    }
+
+    bool doSelect = false;
+    if (const JsonValue* sv = args.find("select"); sv && sv->isBool()) {
+        doSelect = sv->asBool();
+    } else if (hasExplicitChannel && !hasCopyFrom && !doReset &&
+               args.find("sweep_enabled") == nullptr && args.find("spacing") == nullptr) {
+        doSelect = true;
+    }
+    if (doSelect) {
+        activeChannel_ = chIdx;
+    }
+
+    JsonValue res = JsonValue::makeObject();
+    res.set("active_channel", activeChannel_ + 1);
+    res.set("channel", chIdx + 1);
+    res.set("channels", buildChannelsOverviewJson());
     return res;
 }
 
 JsonValue McpServer::toolSetIfbw(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
     if (!device_.isConnected()) {
         isError = true;
         return makeToolError("Device is not connected.");
@@ -619,25 +891,44 @@ JsonValue McpServer::toolSetIfbw(const JsonValue& args, bool& isError) {
         isError = true;
         return makeToolError(err);
     }
-    currentIfbwHz_ = std::max(0, ifbwHz);
+    int clamped = std::max(0, ifbwHz);
+    channels_[chIdx].ifbwHz = clamped;
+    hardwareIfbwHz_ = clamped;
+    hardwareIfbwInitialized_ = true;
+
     JsonValue res = JsonValue::makeObject();
-    res.set("ifbw_hz", currentIfbwHz_);
+    res.set("channel", chIdx + 1);
+    res.set("ifbw_hz", clamped);
     if (device_.deviceInfo().protocol == VnaProtocol::V2Binary) {
-        res.set("v2_reg40", static_cast<int>(currentIfbwHz_ > 0 ? ifbwHzToV2Reg40(currentIfbwHz_) : device_.deviceInfo().initialIfbwReg40));
+        res.set("v2_reg40", static_cast<int>(clamped > 0 ? ifbwHzToV2Reg40(clamped) : device_.deviceInfo().initialIfbwReg40));
     }
     return res;
 }
 
 JsonValue McpServer::toolSweep(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    auto& ch = channels_[chIdx];
+
     if (!device_.isConnected()) {
         isError = true;
         return makeToolError("Device is not connected.");
     }
-    double startMHz = getDoubleArg(args, "start_mhz", lastStartMHz_);
-    double stopMHz = getDoubleArg(args, "stop_mhz", lastStopMHz_);
-    int points = getIntArg(args, "points", lastPoints_);
-    int averages = getIntArg(args, "averages", lastAverages_);
+    double startMHz = getDoubleArg(args, "start_mhz", ch.startMHz);
+    double stopMHz = getDoubleArg(args, "stop_mhz", ch.stopMHz);
+    int points = getIntArg(args, "points", ch.points);
+    int averages = getIntArg(args, "averages", ch.averages);
     int maxSamples = getIntArg(args, "max_samples", 21);
+    SweepSpacing spacing = ch.sweepSpacing;
+    std::string spacingErr;
+    if (!tryParseSweepSpacingArg(args, spacing, spacingErr)) {
+        isError = true;
+        return makeToolError(spacingErr);
+    }
 
     if (startMHz <= 0.0 || stopMHz <= startMHz || points < 2 || points > 4001 || averages < 1 || averages > 100) {
         isError = true;
@@ -645,63 +936,69 @@ JsonValue McpServer::toolSweep(const JsonValue& args, bool& isError) {
     }
 
     if (const JsonValue* z0v = args.find("z0_ohm"); z0v && z0v->isNumber() && z0v->asDouble() > 0.0) {
-        z0_ = z0v->asDouble();
+        ch.z0Ohm = z0v->asDouble();
     }
-    std::string err;
+    bool explicitIfbw = false;
     if (const JsonValue* bwf = args.find("ifbw_hz"); bwf && bwf->isNumber()) {
-        int bw = static_cast<int>(bwf->asInt(0));
-        if (!device_.setIfbwHz(bw, err)) {
+        ch.ifbwHz = std::max(0, static_cast<int>(bwf->asInt(0)));
+        explicitIfbw = true;
+    }
+
+    std::string err;
+    if (explicitIfbw || !hardwareIfbwInitialized_ || hardwareIfbwHz_ != ch.ifbwHz) {
+        if (!device_.setIfbwHz(ch.ifbwHz, err)) {
             isError = true;
             return makeToolError(err);
         }
-        currentIfbwHz_ = std::max(0, bw);
+        hardwareIfbwHz_ = ch.ifbwHz;
+        hardwareIfbwInitialized_ = true;
     }
 
     SweepData raw;
-    if (!device_.sweep(startMHz * 1e6, stopMHz * 1e6, points, averages, raw, err)) {
+    if (!device_.sweep(startMHz * 1e6, stopMHz * 1e6, points, averages, raw, err, nullptr, nullptr, spacing)) {
         isError = true;
         return makeToolError(err);
     }
     device_.exitUsbDataMode();
 
-    lastStartMHz_ = startMHz;
-    lastStopMHz_ = stopMHz;
-    lastPoints_ = points;
-    lastAverages_ = averages;
+    ch.startMHz = startMHz;
+    ch.stopMHz = stopMHz;
+    ch.points = points;
+    ch.averages = averages;
+    ch.sweepSpacing = spacing;
+    ch.currentSweep = std::move(raw);
+    ch.recompute();
 
-    currentSweep_ = std::move(raw);
-    recomputeSweep();
-
-    auto s11Db = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s11, VnaFormat::LogMag);
-    auto s11Deg = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s11, VnaFormat::PhaseDeg);
-    auto vswr = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s11, VnaFormat::VSWR);
-    auto s21Db = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s21, VnaFormat::LogMag);
-    auto s21Deg = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s21, VnaFormat::PhaseDeg);
+    auto s11Db = computeVnaTrace(ch.currentSweep.freqHz, ch.currentSweep.s11, VnaFormat::LogMag);
+    auto s11Deg = computeVnaTrace(ch.currentSweep.freqHz, ch.currentSweep.s11, VnaFormat::PhaseDeg);
+    auto vswr = computeVnaTrace(ch.currentSweep.freqHz, ch.currentSweep.s11, VnaFormat::VSWR);
+    auto s21Db = computeVnaTrace(ch.currentSweep.freqHz, ch.currentSweep.s21, VnaFormat::LogMag);
+    auto s21Deg = computeVnaTrace(ch.currentSweep.freqHz, ch.currentSweep.s21, VnaFormat::PhaseDeg);
 
     size_t minS11Idx = 0;
     size_t maxS21Idx = 0;
-    for (size_t i = 1; i < currentSweep_.size(); ++i) {
+    for (size_t i = 1; i < ch.currentSweep.size(); ++i) {
         if (s11Db[i] < s11Db[minS11Idx]) minS11Idx = i;
         if (s21Db[i] > s21Db[maxS21Idx]) maxS21Idx = i;
     }
 
     JsonValue summary = JsonValue::makeObject();
     summary.set("s11_min_db", s11Db[minS11Idx]);
-    summary.set("s11_min_freq_mhz", currentSweep_.freqHz[minS11Idx] / 1e6);
+    summary.set("s11_min_freq_mhz", ch.currentSweep.freqHz[minS11Idx] / 1e6);
     summary.set("s11_vswr_min", vswr[minS11Idx]);
     summary.set("s21_max_db", s21Db[maxS21Idx]);
-    summary.set("s21_max_freq_mhz", currentSweep_.freqHz[maxS21Idx] / 1e6);
-    summary.set("cal_1port_applied", calData_.enabled && calData_.canApply1Port());
-    summary.set("cal_2port_applied", calData_.enabled && calData_.canApply2Port());
-    summary.set("trl_applied", calData_.enabled && calData_.canApplyTrl());
-    summary.set("cal_kit_name", calData_.calKit.name);
-    summary.set("time_gate_enabled", gateCfg_.enabled);
+    summary.set("s21_max_freq_mhz", ch.currentSweep.freqHz[maxS21Idx] / 1e6);
+    summary.set("cal_1port_applied", ch.calData.enabled && ch.calData.canApply1Port());
+    summary.set("cal_2port_applied", ch.calData.enabled && ch.calData.canApply2Port());
+    summary.set("trl_applied", ch.calData.enabled && ch.calData.canApplyTrl());
+    summary.set("cal_kit_name", ch.calData.calKit.name);
+    summary.set("time_gate_enabled", ch.gateCfg.enabled);
 
     JsonValue samples = JsonValue::makeArray();
-    for (size_t i : sampleIndices(currentSweep_.size(), maxSamples)) {
+    for (size_t i : sampleIndices(ch.currentSweep.size(), maxSamples)) {
         JsonValue pt = JsonValue::makeObject();
         pt.set("index", i);
-        pt.set("freq_mhz", currentSweep_.freqHz[i] / 1e6);
+        pt.set("freq_mhz", ch.currentSweep.freqHz[i] / 1e6);
         pt.set("s11_db", s11Db[i]);
         pt.set("s11_deg", s11Deg[i]);
         pt.set("vswr", vswr[i]);
@@ -711,21 +1008,31 @@ JsonValue McpServer::toolSweep(const JsonValue& args, bool& isError) {
     }
 
     JsonValue res = JsonValue::makeObject();
-    res.set("points", currentSweep_.size());
-    res.set("start_mhz", currentSweep_.freqHz.front() / 1e6);
-    res.set("stop_mhz", currentSweep_.freqHz.back() / 1e6);
-    res.set("ifbw_hz", currentIfbwHz_);
+    res.set("channel", chIdx + 1);
+    res.set("points", ch.currentSweep.size());
+    res.set("start_mhz", ch.currentSweep.freqHz.front() / 1e6);
+    res.set("stop_mhz", ch.currentSweep.freqHz.back() / 1e6);
+    res.set("ifbw_hz", ch.ifbwHz);
+    res.set("sweep_spacing", sweepSpacingToStr(ch.sweepSpacing));
     res.set("summary", std::move(summary));
     res.set("samples", std::move(samples));
     return res;
 }
 
 JsonValue McpServer::toolGetTrace(const JsonValue& args, bool& isError) {
-    if (currentSweep_.empty()) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr, true)) {
         isError = true;
-        return makeToolError("No sweep data available. Run 'sweep' or 'import_touchstone' first.");
+        return makeToolError(chErr);
     }
-    const std::string chStr = toLowerCopy(getStringArg(args, "channel", "s11"));
+    const auto& ch = channels_[chIdx];
+
+    if (ch.currentSweep.empty()) {
+        isError = true;
+        return makeToolError("No sweep data available on " + channelShortName(chIdx) + ". Run 'sweep' or 'import_touchstone' first.");
+    }
+    const std::string chStr = resolveSParamArg(args);
     const std::string fmtStr = getStringArg(args, "format", "log_mag");
     const bool ungated = getBoolArg(args, "ungated", false);
     const int maxPoints = getIntArg(args, "max_points", 51);
@@ -742,30 +1049,31 @@ JsonValue McpServer::toolGetTrace(const JsonValue& args, bool& isError) {
 
     const bool useS21 = (chStr == "s21");
     const auto& src = useS21
-        ? (ungated && currentSweep_.s21Cal.size() == currentSweep_.size() ? currentSweep_.s21Cal : currentSweep_.s21)
-        : (ungated && currentSweep_.s11Cal.size() == currentSweep_.size() ? currentSweep_.s11Cal : currentSweep_.s11);
+        ? (ungated && ch.currentSweep.s21Cal.size() == ch.currentSweep.size() ? ch.currentSweep.s21Cal : ch.currentSweep.s21)
+        : (ungated && ch.currentSweep.s11Cal.size() == ch.currentSweep.size() ? ch.currentSweep.s11Cal : ch.currentSweep.s11);
 
-    auto trace = computeVnaTrace(currentSweep_.freqHz, src, fmt);
+    auto trace = computeVnaTrace(ch.currentSweep.freqHz, src, fmt);
 
     JsonValue res = JsonValue::makeObject();
+    res.set("vna_channel", chIdx + 1);
     res.set("channel", chStr);
     res.set("format", fmtStr);
     res.set("ungated", ungated);
-    res.set("total_points", currentSweep_.size());
+    res.set("total_points", ch.currentSweep.size());
 
     if (const JsonValue* qf = args.find("query_freq_mhz"); qf && qf->isNumber()) {
-        size_t idx = findNearestFreqIndex(currentSweep_.freqHz, qf->asDouble());
+        size_t idx = findNearestFreqIndex(ch.currentSweep.freqHz, qf->asDouble());
         JsonValue q = JsonValue::makeObject();
         q.set("index", idx);
-        q.set("freq_mhz", currentSweep_.freqHz[idx] / 1e6);
+        q.set("freq_mhz", ch.currentSweep.freqHz[idx] / 1e6);
         q.set("value", trace[idx]);
         res.set("query", std::move(q));
     }
 
     JsonValue pts = JsonValue::makeArray();
-    for (size_t i : sampleIndices(currentSweep_.size(), maxPoints)) {
+    for (size_t i : sampleIndices(ch.currentSweep.size(), maxPoints)) {
         JsonValue row = JsonValue::makeObject();
-        row.set("freq_mhz", currentSweep_.freqHz[i] / 1e6);
+        row.set("freq_mhz", ch.currentSweep.freqHz[i] / 1e6);
         row.set("value", trace[i]);
         pts.push(std::move(row));
     }
@@ -774,6 +1082,14 @@ JsonValue McpServer::toolGetTrace(const JsonValue& args, bool& isError) {
 }
 
 JsonValue McpServer::toolCaptureCalibration(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    auto& ch = channels_[chIdx];
+
     if (!device_.isConnected()) {
         isError = true;
         return makeToolError("Device is not connected.");
@@ -790,94 +1106,124 @@ JsonValue McpServer::toolCaptureCalibration(const JsonValue& args, bool& isError
         return makeToolError("Invalid calibration standard: " + stdStr);
     }
 
-    double startMHz = getDoubleArg(args, "start_mhz", lastStartMHz_);
-    double stopMHz = getDoubleArg(args, "stop_mhz", lastStopMHz_);
-    int points = getIntArg(args, "points", lastPoints_);
-    int averages = getIntArg(args, "averages", lastAverages_);
+    double startMHz = getDoubleArg(args, "start_mhz", ch.startMHz);
+    double stopMHz = getDoubleArg(args, "stop_mhz", ch.stopMHz);
+    int points = getIntArg(args, "points", ch.points);
+    int averages = getIntArg(args, "averages", ch.averages);
+    SweepSpacing spacing = ch.sweepSpacing;
+    std::string spacingErr;
+    if (!tryParseSweepSpacingArg(args, spacing, spacingErr)) {
+        isError = true;
+        return makeToolError(spacingErr);
+    }
     if (startMHz <= 0.0 || stopMHz <= startMHz || points < 2 || points > 4001 || averages < 1 || averages > 100) {
         isError = true;
         return makeToolError("Invalid sweep parameters for calibration capture.");
     }
 
-    std::string err;
+    bool explicitIfbw = false;
     if (const JsonValue* bwf = args.find("ifbw_hz"); bwf && bwf->isNumber()) {
-        int bw = static_cast<int>(bwf->asInt(0));
-        if (!device_.setIfbwHz(bw, err)) {
+        ch.ifbwHz = std::max(0, static_cast<int>(bwf->asInt(0)));
+        explicitIfbw = true;
+    }
+
+    std::string err;
+    if (explicitIfbw || !hardwareIfbwInitialized_ || hardwareIfbwHz_ != ch.ifbwHz) {
+        if (!device_.setIfbwHz(ch.ifbwHz, err)) {
             isError = true;
             return makeToolError(err);
         }
-        currentIfbwHz_ = std::max(0, bw);
+        hardwareIfbwHz_ = ch.ifbwHz;
+        hardwareIfbwInitialized_ = true;
     }
 
     SweepData sw;
-    if (!device_.sweep(startMHz * 1e6, stopMHz * 1e6, points, averages, sw, err)) {
+    if (!device_.sweep(startMHz * 1e6, stopMHz * 1e6, points, averages, sw, err, nullptr, nullptr, spacing)) {
         isError = true;
         return makeToolError(err);
     }
     device_.exitUsbDataMode();
 
-    lastStartMHz_ = startMHz;
-    lastStopMHz_ = stopMHz;
-    lastPoints_ = points;
-    lastAverages_ = averages;
-
-    calData_.setStandard(stdChar, sw);
-    recomputeSweep();
+    ch.startMHz = startMHz;
+    ch.stopMHz = stopMHz;
+    ch.points = points;
+    ch.averages = averages;
+    ch.sweepSpacing = spacing;
+    ch.calData.setStandard(stdChar, sw);
+    ch.recompute();
 
     JsonValue res = JsonValue::makeObject();
+    res.set("channel", chIdx + 1);
     res.set("captured", stdStr);
+    res.set("sweep_spacing", sweepSpacingToStr(ch.sweepSpacing));
     res.set("points", sw.size());
-    res.set("ready_1port", calData_.canApply1Port());
-    res.set("ready_2port", calData_.canApply2Port());
+    res.set("ready_1port", ch.calData.canApply1Port());
+    res.set("ready_2port", ch.calData.canApply2Port());
     return res;
 }
 
 JsonValue McpServer::toolConfigureCalibration(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    auto& ch = channels_[chIdx];
+
     if (getBoolArg(args, "reset", false)) {
-        calData_.clear();
+        ch.calData.clear();
     }
     if (const JsonValue* en = args.find("enabled"); en && en->isBool()) {
-        calData_.enabled = en->asBool();
+        ch.calData.enabled = en->asBool();
     }
     if (const JsonValue* ext = args.find("port_extension_ps"); ext && ext->isNumber()) {
-        calData_.portExtensionPs = ext->asDouble();
+        ch.calData.portExtensionPs = ext->asDouble();
     }
     if (const JsonValue* z = args.find("z0_ohm"); z && z->isNumber()) {
         if (z->asDouble() <= 0.0) {
             isError = true;
             return makeToolError("z0_ohm must be positive.");
         }
-        z0_ = z->asDouble();
+        ch.z0Ohm = z->asDouble();
     }
-    recomputeSweep();
+    ch.recompute();
 
     JsonValue res = JsonValue::makeObject();
-    res.set("enabled", calData_.enabled);
-    res.set("port_extension_ps", calData_.portExtensionPs);
-    res.set("z0_ohm", z0_);
-    res.set("ready_1port", calData_.canApply1Port());
-    res.set("ready_2port", calData_.canApply2Port());
+    res.set("channel", chIdx + 1);
+    res.set("enabled", ch.calData.enabled);
+    res.set("port_extension_ps", ch.calData.portExtensionPs);
+    res.set("z0_ohm", ch.z0Ohm);
+    res.set("ready_1port", ch.calData.canApply1Port());
+    res.set("ready_2port", ch.calData.canApply2Port());
     return res;
 }
 
 JsonValue McpServer::toolConfigureCalKit(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    auto& ch = channels_[chIdx];
     std::string err;
 
     if (const JsonValue* pv = args.find("preset"); pv && pv->isString()) {
         const std::string p = toLowerCopy(pv->asString());
-        ConnectorSex sex = calData_.calKit.selectedGender;
+        ConnectorSex sex = ch.calData.calKit.selectedGender;
         if (const JsonValue* gv = args.find("gender"); gv && gv->isString()) {
             sex = connectorSexFromString(gv->asString());
         }
         const ConnectorSex sexedDef = (sex == ConnectorSex::Female) ? ConnectorSex::Female : ConnectorSex::Male;
         if (p == "ideal") {
-            calData_.calKit = makeIdealCalKit(z0_);
+            ch.calData.calKit = makeIdealCalKit(ch.z0Ohm);
         } else if (p == "85031b" || p == "keysight_85031b") {
-            calData_.calKit = makeKeysight85031BCalKit();
+            ch.calData.calKit = makeKeysight85031BCalKit();
         } else if (p == "85032f" || p == "keysight_85032f") {
-            calData_.calKit = makeKeysight85032FCalKit(sexedDef);
+            ch.calData.calKit = makeKeysight85032FCalKit(sexedDef);
         } else if (p == "85033e" || p == "85033d" || p == "keysight_85033e") {
-            calData_.calKit = makeKeysight85033ECalKit(sexedDef);
+            ch.calData.calKit = makeKeysight85033ECalKit(sexedDef);
         } else {
             isError = true;
             return makeToolError("Unknown preset: " + pv->asString());
@@ -890,28 +1236,28 @@ JsonValue McpServer::toolConfigureCalKit(const JsonValue& args, bool& isError) {
             isError = true;
             return makeToolError(err);
         }
-        calData_.calKit = std::move(loaded);
+        ch.calData.calKit = std::move(loaded);
     }
 
     if (const JsonValue* gv = args.find("gender"); gv && gv->isString()) {
         const ConnectorSex g = connectorSexFromString(gv->asString());
-        if (calData_.calKit.hasSexedStandards() && g != ConnectorSex::None) {
-            calData_.calKit.applyGenderSelection(g);
+        if (ch.calData.calKit.hasSexedStandards() && g != ConnectorSex::None) {
+            ch.calData.calKit.applyGenderSelection(g);
         } else {
-            calData_.calKit.selectedGender = g;
+            ch.calData.calKit.selectedGender = g;
         }
     }
 
     if (const JsonValue* er = args.find("enhanced_response"); er && er->isBool()) {
-        calData_.calKit.enhancedResponse = er->asBool();
+        ch.calData.calKit.enhancedResponse = er->asBool();
     }
 
     if (const std::string stdName = toLowerCopy(getStringArg(args, "standard")); !stdName.empty()) {
         CalStandardDef* s = nullptr;
-        if (stdName == "open") s = &calData_.calKit.openStd;
-        else if (stdName == "short") s = &calData_.calKit.shortStd;
-        else if (stdName == "load") s = &calData_.calKit.loadStd;
-        else if (stdName == "thru") s = &calData_.calKit.thruStd;
+        if (stdName == "open") s = &ch.calData.calKit.openStd;
+        else if (stdName == "short") s = &ch.calData.calKit.shortStd;
+        else if (stdName == "load") s = &ch.calData.calKit.loadStd;
+        else if (stdName == "thru") s = &ch.calData.calKit.thruStd;
         else {
             isError = true;
             return makeToolError("Invalid standard name: " + stdName);
@@ -946,15 +1292,15 @@ JsonValue McpServer::toolConfigureCalKit(const JsonValue& args, bool& isError) {
             }
         }
         if (getBoolArg(args, "register_current_sweep", false)) {
-            if (currentSweep_.empty()) {
+            if (ch.currentSweep.empty()) {
                 isError = true;
-                return makeToolError("No current sweep available to register as Data-Based standard.");
+                return makeToolError("No current sweep available on " + channelShortName(chIdx) + " to register as Data-Based standard.");
             }
             const std::string lbl = s->label.empty() ? (stdName + "_measured") : s->label;
             if (stdName == "thru") {
-                s->setFromMeasured2Port(currentSweep_.freqHz, currentSweep_.s11, currentSweep_.s21, currentSweep_.s21, currentSweep_.s11, z0_, lbl);
+                s->setFromMeasured2Port(ch.currentSweep.freqHz, ch.currentSweep.s11, ch.currentSweep.s21, ch.currentSweep.s21, ch.currentSweep.s11, ch.z0Ohm, lbl);
             } else {
-                s->setFromMeasured1Port(currentSweep_.freqHz, currentSweep_.s11, z0_, lbl);
+                s->setFromMeasured1Port(ch.currentSweep.freqHz, ch.currentSweep.s11, ch.z0Ohm, lbl);
             }
         }
         if (const std::string expPath = getStringArg(args, "export_standard_path"); !expPath.empty()) {
@@ -975,17 +1321,17 @@ JsonValue McpServer::toolConfigureCalKit(const JsonValue& args, bool& isError) {
 
     if (const std::string savePath = getStringArg(args, "save_path"); !savePath.empty()) {
         const bool needInline =
-            (calData_.calKit.openStd.source == CalStdSource::DataBased && calData_.calKit.openStd.dataFilePath.empty()) ||
-            (calData_.calKit.shortStd.source == CalStdSource::DataBased && calData_.calKit.shortStd.dataFilePath.empty()) ||
-            (calData_.calKit.loadStd.source == CalStdSource::DataBased && calData_.calKit.loadStd.dataFilePath.empty()) ||
-            (calData_.calKit.thruStd.source == CalStdSource::DataBased && calData_.calKit.thruStd.dataFilePath.empty());
-        if (!calData_.calKit.saveToFile(savePath, err, needInline)) {
+            (ch.calData.calKit.openStd.source == CalStdSource::DataBased && ch.calData.calKit.openStd.dataFilePath.empty()) ||
+            (ch.calData.calKit.shortStd.source == CalStdSource::DataBased && ch.calData.calKit.shortStd.dataFilePath.empty()) ||
+            (ch.calData.calKit.loadStd.source == CalStdSource::DataBased && ch.calData.calKit.loadStd.dataFilePath.empty()) ||
+            (ch.calData.calKit.thruStd.source == CalStdSource::DataBased && ch.calData.calKit.thruStd.dataFilePath.empty());
+        if (!ch.calData.calKit.saveToFile(savePath, err, needInline)) {
             isError = true;
             return makeToolError(err);
         }
     }
 
-    recomputeSweep();
+    ch.recompute();
 
     auto summarizeStd = [](const CalStandardDef& s) {
         JsonValue o = JsonValue::makeObject();
@@ -999,20 +1345,28 @@ JsonValue McpServer::toolConfigureCalKit(const JsonValue& args, bool& isError) {
     };
 
     JsonValue res = JsonValue::makeObject();
-    res.set("name", calData_.calKit.name);
-    res.set("connector", calData_.calKit.connector);
-    res.set("gender", connectorSexToString(calData_.calKit.selectedGender));
-    res.set("enhanced_response", calData_.calKit.enhancedResponse);
-    res.set("open", summarizeStd(calData_.calKit.openStd));
-    res.set("short", summarizeStd(calData_.calKit.shortStd));
-    res.set("load", summarizeStd(calData_.calKit.loadStd));
-    res.set("thru", summarizeStd(calData_.calKit.thruStd));
+    res.set("channel", chIdx + 1);
+    res.set("name", ch.calData.calKit.name);
+    res.set("connector", ch.calData.calKit.connector);
+    res.set("gender", connectorSexToString(ch.calData.calKit.selectedGender));
+    res.set("enhanced_response", ch.calData.calKit.enhancedResponse);
+    res.set("open", summarizeStd(ch.calData.calKit.openStd));
+    res.set("short", summarizeStd(ch.calData.calKit.shortStd));
+    res.set("load", summarizeStd(ch.calData.calKit.loadStd));
+    res.set("thru", summarizeStd(ch.calData.calKit.thruStd));
     return res;
 }
 
 JsonValue McpServer::toolConfigureTrl(const JsonValue& args, bool& isError) {
-    auto& trl = calData_.trl;
-    trl.refZ0Ohm = z0_;
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    auto& ch = channels_[chIdx];
+    auto& trl = ch.calData.trl;
+    trl.refZ0Ohm = ch.z0Ohm;
     std::string err;
 
     if (getBoolArg(args, "reset", false)) {
@@ -1069,11 +1423,11 @@ JsonValue McpServer::toolConfigureTrl(const JsonValue& args, bool& isError) {
             }
             if (ts.is2Port) {
                 for (size_t i = 0; i < ts.freqHz.size(); ++i) {
-                    TwoPortS rs = renormalizeTwoPortS({ts.s11[i], ts.s21[i], ts.s12[i], ts.s22[i]}, ts.refZ0Ohm, z0_);
+                    TwoPortS rs = renormalizeTwoPortS({ts.s11[i], ts.s21[i], ts.s12[i], ts.s22[i]}, ts.refZ0Ohm, ch.z0Ohm);
                     ts.s11[i] = rs.s11; ts.s21[i] = rs.s21; ts.s12[i] = rs.s12; ts.s22[i] = rs.s22;
                 }
             } else {
-                for (auto& g : ts.s11) g = renormalizeGamma1Port(g, ts.refZ0Ohm, z0_);
+                for (auto& g : ts.s11) g = renormalizeGamma1Port(g, ts.refZ0Ohm, ch.z0Ohm);
             }
 
             if (capStd == "thru") {
@@ -1117,21 +1471,29 @@ JsonValue McpServer::toolConfigureTrl(const JsonValue& args, bool& isError) {
                     isError = true;
                     return makeToolError("Device is not connected for live_sweep.");
                 }
-                if (!device_.sweep(lastStartMHz_ * 1e6, lastStopMHz_ * 1e6, lastPoints_, lastAverages_, sw, err)) {
+                if (!hardwareIfbwInitialized_ || hardwareIfbwHz_ != ch.ifbwHz) {
+                    if (!device_.setIfbwHz(ch.ifbwHz, err)) {
+                        isError = true;
+                        return makeToolError(err);
+                    }
+                    hardwareIfbwHz_ = ch.ifbwHz;
+                    hardwareIfbwInitialized_ = true;
+                }
+                if (!device_.sweep(ch.startMHz * 1e6, ch.stopMHz * 1e6, ch.points, ch.averages, sw, err, nullptr, nullptr, ch.sweepSpacing)) {
                     isError = true;
                     return makeToolError(err);
                 }
                 device_.exitUsbDataMode();
             } else {
-                if (currentSweep_.empty()) {
+                if (ch.currentSweep.empty()) {
                     isError = true;
-                    return makeToolError("No current_sweep available.");
+                    return makeToolError("No current_sweep available on " + channelShortName(chIdx) + ".");
                 }
-                sw = currentSweep_;
+                sw = ch.currentSweep;
             }
 
             if (trl.tierMode == TrlTierMode::Tier2AfterSolt) {
-                calData_.applyTier1Only(sw, z0_);
+                ch.calData.applyTier1Only(sw, ch.z0Ohm);
             } else {
                 sw.s11 = sw.s11Raw;
                 sw.s21 = sw.s21Raw;
@@ -1173,7 +1535,7 @@ JsonValue McpServer::toolConfigureTrl(const JsonValue& args, bool& isError) {
     }
 
     if (getBoolArg(args, "solve", false)) {
-        const std::vector<double>& grid = !currentSweep_.empty() ? currentSweep_.freqHz : trl.thruFreqHz;
+        const std::vector<double>& grid = !ch.currentSweep.empty() ? ch.currentSweep.freqHz : trl.thruFreqHz;
         if (!trl.solve(grid, err)) {
             isError = true;
             return makeToolError(err);
@@ -1194,13 +1556,13 @@ JsonValue McpServer::toolConfigureTrl(const JsonValue& args, bool& isError) {
             s12[i] = trl.full2PortDeembedded[i].s12;
             s22[i] = trl.full2PortDeembedded[i].s22;
         }
-        if (!saveTouchstone2PortFull(expFull, trl.full2PortFreqHz, s11, s21, s12, s22, z0_, err)) {
+        if (!saveTouchstone2PortFull(expFull, trl.full2PortFreqHz, s11, s21, s12, s22, ch.z0Ohm, err)) {
             isError = true;
             return makeToolError(err);
         }
     }
 
-    recomputeSweep();
+    ch.recompute();
 
     double minMargin = trl.phaseMarginDeg.empty() ? 0.0 : 90.0;
     for (double m : trl.phaseMarginDeg) {
@@ -1208,9 +1570,10 @@ JsonValue McpServer::toolConfigureTrl(const JsonValue& args, bool& isError) {
     }
 
     JsonValue res = JsonValue::makeObject();
+    res.set("channel", chIdx + 1);
     res.set("enabled", trl.enabled);
     res.set("solved", trl.solved);
-    res.set("ready", calData_.canApplyTrl());
+    res.set("ready", ch.calData.canApplyTrl());
     res.set("has_thru", trl.hasThru);
     res.set("has_reflect1", trl.hasReflect1);
     res.set("has_reflect2", trl.hasReflect2);
@@ -1224,49 +1587,75 @@ JsonValue McpServer::toolConfigureTrl(const JsonValue& args, bool& isError) {
 }
 
 JsonValue McpServer::toolSaveCalibration(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    const auto& ch = channels_[chIdx];
+
     const std::string path = getStringArg(args, "path");
     if (path.empty()) {
         isError = true;
         return makeToolError("Missing 'path'.");
     }
     std::string err;
-    if (!calData_.saveToFile(path, err)) {
+    if (!ch.calData.saveToFile(path, err)) {
         isError = true;
         return makeToolError(err);
     }
     JsonValue res = JsonValue::makeObject();
+    res.set("channel", chIdx + 1);
     res.set("saved", path);
-    res.set("points", calData_.freqHz.size());
+    res.set("points", ch.calData.freqHz.size());
     return res;
 }
 
 JsonValue McpServer::toolLoadCalibration(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    auto& ch = channels_[chIdx];
+
     const std::string path = getStringArg(args, "path");
     if (path.empty()) {
         isError = true;
         return makeToolError("Missing 'path'.");
     }
     std::string err;
-    if (!calData_.loadFromFile(path, err)) {
+    if (!ch.calData.loadFromFile(path, err)) {
         isError = true;
         return makeToolError(err);
     }
-    recomputeSweep();
+    ch.recompute();
 
     JsonValue res = JsonValue::makeObject();
+    res.set("channel", chIdx + 1);
     res.set("loaded", path);
-    res.set("points", calData_.freqHz.size());
-    res.set("ready_1port", calData_.canApply1Port());
-    res.set("ready_2port", calData_.canApply2Port());
+    res.set("points", ch.calData.freqHz.size());
+    res.set("ready_1port", ch.calData.canApply1Port());
+    res.set("ready_2port", ch.calData.canApply2Port());
     return res;
 }
 
 JsonValue McpServer::toolMeasureImpedance(const JsonValue& args, bool& isError) {
-    if (currentSweep_.empty()) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
         isError = true;
-        return makeToolError("No sweep data available. Run 'sweep' or 'import_touchstone' first.");
+        return makeToolError(chErr);
     }
-    ImpedanceMethod method = lastImpMethod_;
+    auto& ch = channels_[chIdx];
+
+    if (ch.currentSweep.empty()) {
+        isError = true;
+        return makeToolError("No sweep data available on " + channelShortName(chIdx) + ". Run 'sweep' or 'import_touchstone' first.");
+    }
+    ImpedanceMethod method = ch.impMethod;
     if (const JsonValue* mv = args.find("method"); mv && mv->isString()) {
         if (!parseImpMethod(mv->asString(), method)) {
             isError = true;
@@ -1274,12 +1663,12 @@ JsonValue McpServer::toolMeasureImpedance(const JsonValue& args, bool& isError) 
         }
     }
     if (const JsonValue* zv = args.find("z0_ohm"); zv && zv->isNumber() && zv->asDouble() > 0.0) {
-        z0_ = zv->asDouble();
+        ch.z0Ohm = zv->asDouble();
     }
     const int maxPoints = getIntArg(args, "max_points", 21);
-    lastImpMethod_ = method;
+    ch.impMethod = method;
 
-    auto imp = computeImpedanceSweep(currentSweep_, method, z0_);
+    auto imp = computeImpedanceSweep(ch.currentSweep, method, ch.z0Ohm);
     auto srf = findSelfResonantFrequency(imp);
 
     auto pointToJson = [](const ImpedancePoint& pt) {
@@ -1301,7 +1690,8 @@ JsonValue McpServer::toolMeasureImpedance(const JsonValue& args, bool& isError) 
     };
 
     JsonValue res = JsonValue::makeObject();
-    res.set("z0_ohm", z0_);
+    res.set("channel", chIdx + 1);
+    res.set("z0_ohm", ch.z0Ohm);
     res.set("total_points", imp.size());
     if (srf.has_value()) {
         res.set("srf_mhz", *srf / 1e6);
@@ -1311,7 +1701,7 @@ JsonValue McpServer::toolMeasureImpedance(const JsonValue& args, bool& isError) 
 
     size_t queryIdx = imp.size() / 2;
     if (const JsonValue* qf = args.find("query_freq_mhz"); qf && qf->isNumber()) {
-        queryIdx = findNearestFreqIndex(currentSweep_.freqHz, qf->asDouble());
+        queryIdx = findNearestFreqIndex(ch.currentSweep.freqHz, qf->asDouble());
     }
     res.set("query_point", pointToJson(imp[queryIdx]));
 
@@ -1324,18 +1714,26 @@ JsonValue McpServer::toolMeasureImpedance(const JsonValue& args, bool& isError) 
 }
 
 JsonValue McpServer::toolComputeTdr(const JsonValue& args, bool& isError) {
-    if (currentSweep_.size() < 4) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr, true)) {
         isError = true;
-        return makeToolError("Need at least 4 sweep points for TDR.");
+        return makeToolError(chErr);
     }
-    double vf = std::clamp(getDoubleArg(args, "velocity_factor", gateCfg_.velocityFactor), 0.05, 1.0);
+    const auto& ch = channels_[chIdx];
+
+    if (ch.currentSweep.size() < 4) {
+        isError = true;
+        return makeToolError("Need at least 4 sweep points for TDR on " + channelShortName(chIdx) + ".");
+    }
+    double vf = std::clamp(getDoubleArg(args, "velocity_factor", ch.gateCfg.velocityFactor), 0.05, 1.0);
     std::string winStr = getStringArg(args, "window", "hann");
     WindowType win = WindowType::Hann;
     if (!parseWindowType(winStr, win)) {
         isError = true;
         return makeToolError("Invalid TDR window: " + winStr);
     }
-    std::string chStr = toLowerCopy(getStringArg(args, "channel", "s11"));
+    std::string chStr = resolveSParamArg(args);
     if (chStr != "s11" && chStr != "s21") {
         isError = true;
         return makeToolError("Invalid channel: " + chStr);
@@ -1345,16 +1743,17 @@ JsonValue McpServer::toolComputeTdr(const JsonValue& args, bool& isError) {
     const bool isTx = (chStr == "s21");
 
     const auto& src = isTx
-        ? (ungated && currentSweep_.s21Cal.size() == currentSweep_.size() ? currentSweep_.s21Cal : currentSweep_.s21)
-        : (ungated && currentSweep_.s11Cal.size() == currentSweep_.size() ? currentSweep_.s11Cal : currentSweep_.s11);
+        ? (ungated && ch.currentSweep.s21Cal.size() == ch.currentSweep.size() ? ch.currentSweep.s21Cal : ch.currentSweep.s21)
+        : (ungated && ch.currentSweep.s11Cal.size() == ch.currentSweep.size() ? ch.currentSweep.s11Cal : ch.currentSweep.s11);
 
-    TdrResult tdr = computeTdr(currentSweep_.freqHz, src, vf, win, isTx);
+    TdrResult tdr = computeTdr(ch.currentSweep.freqHz, src, vf, win, isTx);
     if (tdr.distanceM.empty()) {
         isError = true;
         return makeToolError("TDR computation produced no samples.");
     }
 
     JsonValue res = JsonValue::makeObject();
+    res.set("vna_channel", chIdx + 1);
     res.set("channel", chStr);
     res.set("window", winStr);
     res.set("velocity_factor", vf);
@@ -1380,64 +1779,81 @@ JsonValue McpServer::toolComputeTdr(const JsonValue& args, bool& isError) {
 }
 
 JsonValue McpServer::toolConfigureTimeGate(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    auto& ch = channels_[chIdx];
+
     if (const JsonValue* v = args.find("enabled"); v && v->isBool()) {
-        gateCfg_.enabled = v->asBool();
+        ch.gateCfg.enabled = v->asBool();
     }
     if (const JsonValue* v = args.find("mode"); v && v->isString()) {
         std::string m = toLowerCopy(v->asString());
-        if (m == "bandpass") gateCfg_.mode = GateMode::Bandpass;
-        else if (m == "notch") gateCfg_.mode = GateMode::Notch;
+        if (m == "bandpass") ch.gateCfg.mode = GateMode::Bandpass;
+        else if (m == "notch") ch.gateCfg.mode = GateMode::Notch;
         else { isError = true; return makeToolError("Invalid gate mode: " + m); }
     }
     if (const JsonValue* v = args.find("shape"); v && v->isString()) {
         std::string s = toLowerCopy(v->asString());
-        if (s == "minimum" || s == "min") gateCfg_.shape = GateShape::Minimum;
-        else if (s == "normal") gateCfg_.shape = GateShape::Normal;
-        else if (s == "wide") gateCfg_.shape = GateShape::Wide;
-        else if (s == "maximum" || s == "max") gateCfg_.shape = GateShape::Maximum;
+        if (s == "minimum" || s == "min") ch.gateCfg.shape = GateShape::Minimum;
+        else if (s == "normal") ch.gateCfg.shape = GateShape::Normal;
+        else if (s == "wide") ch.gateCfg.shape = GateShape::Wide;
+        else if (s == "maximum" || s == "max") ch.gateCfg.shape = GateShape::Maximum;
         else { isError = true; return makeToolError("Invalid gate shape: " + s); }
     }
     if (const JsonValue* v = args.find("target"); v && v->isString()) {
         std::string t = toLowerCopy(v->asString());
-        if (t == "s11") gateCfg_.target = GateTarget::S11;
-        else if (t == "s21") gateCfg_.target = GateTarget::S21;
-        else if (t == "both") gateCfg_.target = GateTarget::Both;
+        if (t == "s11") ch.gateCfg.target = GateTarget::S11;
+        else if (t == "s21") ch.gateCfg.target = GateTarget::S21;
+        else if (t == "both") ch.gateCfg.target = GateTarget::Both;
         else { isError = true; return makeToolError("Invalid gate target: " + t); }
     }
     if (const JsonValue* v = args.find("unit"); v && v->isString()) {
         std::string u = toLowerCopy(v->asString());
-        if (u == "distance_m") gateCfg_.unit = GateUnit::DistanceM;
-        else if (u == "time_ns") gateCfg_.unit = GateUnit::TimeNs;
+        if (u == "distance_m") ch.gateCfg.unit = GateUnit::DistanceM;
+        else if (u == "time_ns") ch.gateCfg.unit = GateUnit::TimeNs;
         else { isError = true; return makeToolError("Invalid gate unit: " + u); }
     }
     if (const JsonValue* v = args.find("start_value"); v && v->isNumber()) {
-        gateCfg_.startValue = v->asDouble();
+        ch.gateCfg.startValue = v->asDouble();
     }
     if (const JsonValue* v = args.find("stop_value"); v && v->isNumber()) {
-        gateCfg_.stopValue = v->asDouble();
+        ch.gateCfg.stopValue = v->asDouble();
     }
     if (const JsonValue* v = args.find("velocity_factor"); v && v->isNumber()) {
-        gateCfg_.velocityFactor = std::clamp(v->asDouble(), 0.05, 1.0);
+        ch.gateCfg.velocityFactor = std::clamp(v->asDouble(), 0.05, 1.0);
     }
     if (const JsonValue* v = args.find("edge_renormalize"); v && v->isBool()) {
-        gateCfg_.edgeRenormalize = v->asBool();
+        ch.gateCfg.edgeRenormalize = v->asBool();
     }
 
-    if (gateCfg_.enabled && gateCfg_.stopValue <= gateCfg_.startValue) {
+    if (ch.gateCfg.enabled && ch.gateCfg.stopValue <= ch.gateCfg.startValue) {
         isError = true;
         return makeToolError("Time gate stop_value must be greater than start_value.");
     }
 
-    recomputeSweep();
+    ch.recompute();
 
     JsonValue res = JsonValue::makeObject();
-    res.set("enabled", gateCfg_.enabled);
-    res.set("description", describeTimeGate(gateCfg_));
-    res.set("sweep_points", currentSweep_.size());
+    res.set("channel", chIdx + 1);
+    res.set("enabled", ch.gateCfg.enabled);
+    res.set("description", describeTimeGate(ch.gateCfg));
+    res.set("sweep_points", ch.currentSweep.size());
     return res;
 }
 
 JsonValue McpServer::toolImportTouchstone(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    auto& ch = channels_[chIdx];
+
     const std::string path = getStringArg(args, "path");
     if (path.empty()) {
         isError = true;
@@ -1451,22 +1867,36 @@ JsonValue McpServer::toolImportTouchstone(const JsonValue& args, bool& isError) 
         return makeToolError(err);
     }
     if (importedZ0 > 0.0) {
-        z0_ = importedZ0;
+        ch.z0Ohm = importedZ0;
     }
-    currentSweep_ = std::move(loaded);
-    recomputeSweep();
+    if (!loaded.empty()) {
+        ch.startMHz = loaded.freqHz.front() / 1e6;
+        ch.stopMHz = loaded.freqHz.back() / 1e6;
+        ch.points = static_cast<int>(loaded.size());
+    }
+    ch.currentSweep = std::move(loaded);
+    ch.recompute();
 
     JsonValue res = JsonValue::makeObject();
+    res.set("channel", chIdx + 1);
     res.set("imported", path);
-    res.set("points", currentSweep_.size());
-    res.set("start_mhz", currentSweep_.freqHz.front() / 1e6);
-    res.set("stop_mhz", currentSweep_.freqHz.back() / 1e6);
-    res.set("z0_ohm", z0_);
-    res.set("skip_calibration", currentSweep_.skipCalibration);
+    res.set("points", ch.currentSweep.size());
+    res.set("start_mhz", ch.currentSweep.freqHz.front() / 1e6);
+    res.set("stop_mhz", ch.currentSweep.freqHz.back() / 1e6);
+    res.set("z0_ohm", ch.z0Ohm);
+    res.set("skip_calibration", ch.currentSweep.skipCalibration);
     return res;
 }
 
 JsonValue McpServer::toolExportTouchstone(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    const auto& ch = channels_[chIdx];
+
     const std::string path = getStringArg(args, "path");
     if (path.empty()) {
         isError = true;
@@ -1481,44 +1911,134 @@ JsonValue McpServer::toolExportTouchstone(const JsonValue& args, bool& isError) 
         return makeToolError("Invalid Touchstone format: " + fmt);
     }
     std::string err;
-    std::string gateNote = gateCfg_.enabled ? describeTimeGate(gateCfg_) : "";
+    std::string gateNote = ch.gateCfg.enabled ? describeTimeGate(ch.gateCfg) : "";
     bool ok = (fmt == "s1p")
-        ? exportTouchstoneS1P(path, currentSweep_, z0_, err, gateNote)
-        : exportTouchstoneS2P(path, currentSweep_, z0_, err, gateNote);
+        ? exportTouchstoneS1P(path, ch.currentSweep, ch.z0Ohm, err, gateNote)
+        : exportTouchstoneS2P(path, ch.currentSweep, ch.z0Ohm, err, gateNote);
     if (!ok) {
         isError = true;
         return makeToolError(err);
     }
     JsonValue res = JsonValue::makeObject();
+    res.set("channel", chIdx + 1);
     res.set("exported", path);
     res.set("format", fmt);
-    res.set("points", currentSweep_.size());
+    res.set("points", ch.currentSweep.size());
     return res;
 }
 
 JsonValue McpServer::toolExportCsv(const JsonValue& args, bool& isError) {
+    int chIdx = activeChannel_;
+    std::string chErr;
+    if (!resolveChannelArg(args, chIdx, chErr)) {
+        isError = true;
+        return makeToolError(chErr);
+    }
+    const auto& ch = channels_[chIdx];
+
     const std::string path = getStringArg(args, "path");
     if (path.empty()) {
         isError = true;
         return makeToolError("Missing 'path'.");
     }
-    ImpedanceMethod method = lastImpMethod_;
+    ImpedanceMethod method = ch.impMethod;
     if (const JsonValue* mv = args.find("impedance_method"); mv && mv->isString()) {
         if (!parseImpMethod(mv->asString(), method)) {
             isError = true;
             return makeToolError("Invalid impedance_method: " + mv->asString());
         }
     }
-    auto imp = computeImpedanceSweep(currentSweep_, method, z0_);
+    auto imp = computeImpedanceSweep(ch.currentSweep, method, ch.z0Ohm);
     std::string err;
-    std::string gateNote = gateCfg_.enabled ? describeTimeGate(gateCfg_) : "";
-    if (!exportCsv(path, currentSweep_, imp, err, gateNote)) {
+    std::string gateNote = ch.gateCfg.enabled ? describeTimeGate(ch.gateCfg) : "";
+    if (!exportCsv(path, ch.currentSweep, imp, err, gateNote)) {
         isError = true;
         return makeToolError(err);
     }
     JsonValue res = JsonValue::makeObject();
+    res.set("channel", chIdx + 1);
     res.set("exported", path);
-    res.set("points", currentSweep_.size());
+    res.set("points", ch.currentSweep.size());
+    return res;
+}
+
+JsonValue McpServer::toolSaveState(const JsonValue& args, bool& isError) {
+    const std::string path = getStringArg(args, "path");
+    if (path.empty()) {
+        isError = true;
+        return makeToolError("Missing 'path'.");
+    }
+    StateScope scope = StateScope::Full;
+    if (const JsonValue* sv = args.find("scope"); sv && !sv->isNull()) {
+        if (!sv->isString() || !parseStateScope(sv->asString(), scope)) {
+            isError = true;
+            return makeToolError("Invalid 'scope' (expected 'full', 'calibration_only', or 'settings_only').");
+        }
+    }
+
+    AppSetupState st = AppSetupState::makeDefault();
+    st.activeChannel = activeChannel_;
+    const bool includeCal = (scope == StateScope::Full || scope == StateScope::CalibrationOnly);
+    for (int i = 0; i < kMaxChannels; ++i) {
+        st.channels[static_cast<size_t>(i)].copyCoreFrom(channels_[static_cast<size_t>(i)], includeCal);
+    }
+
+    std::string err;
+    if (!saveAppSetupState(path, st, scope, err, false)) {
+        isError = true;
+        return makeToolError(err);
+    }
+
+    JsonValue res = JsonValue::makeObject();
+    res.set("saved", path);
+    res.set("scope", stateScopeToString(scope));
+    res.set("active_channel", activeChannel_ + 1);
+    res.set("channels", buildChannelsOverviewJson());
+    return res;
+}
+
+JsonValue McpServer::toolLoadState(const JsonValue& args, bool& isError) {
+    const std::string path = getStringArg(args, "path");
+    if (path.empty()) {
+        isError = true;
+        return makeToolError("Missing 'path'.");
+    }
+    StateLoadMode mode = StateLoadMode::Auto;
+    if (const JsonValue* mv = args.find("mode"); mv && !mv->isNull()) {
+        if (!mv->isString() || !parseStateLoadMode(mv->asString(), mode)) {
+            isError = true;
+            return makeToolError("Invalid 'mode' (expected 'auto', 'full', 'calibration_only', or 'settings_only').");
+        }
+    }
+
+    AppSetupState st;
+    std::string err;
+    if (!loadAppSetupState(path, st, err)) {
+        isError = true;
+        return makeToolError(err);
+    }
+    bool applySettings = false;
+    bool applyCalibration = false;
+    if (!resolveStateLoadActions(st.scope, mode, applySettings, applyCalibration, err)) {
+        isError = true;
+        return makeToolError(err);
+    }
+
+    for (int i = 0; i < kMaxChannels; ++i) {
+        st.channels[static_cast<size_t>(i)].applyCoreTo(
+            channels_[static_cast<size_t>(i)], applySettings, applyCalibration);
+    }
+    if (applySettings) {
+        activeChannel_ = std::clamp(st.activeChannel, 0, kMaxChannels - 1);
+    }
+
+    JsonValue res = JsonValue::makeObject();
+    res.set("loaded", path);
+    res.set("file_scope", stateScopeToString(st.scope));
+    res.set("applied_settings", applySettings);
+    res.set("applied_calibration", applyCalibration);
+    res.set("active_channel", activeChannel_ + 1);
+    res.set("channels", buildChannelsOverviewJson());
     return res;
 }
 

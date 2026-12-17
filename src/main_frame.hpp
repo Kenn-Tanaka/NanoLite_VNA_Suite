@@ -3,7 +3,9 @@
 #include "i18n.hpp"
 #include "nanovna_v2.hpp"
 #include "plot_panel.hpp"
+#include "vna_channel.hpp"
 #include "vna_math.hpp"
+#include "vna_state.hpp"
 
 #include <array>
 #include <atomic>
@@ -15,11 +17,13 @@
 #include <wx/frame.h>
 #include <wx/listctrl.h>
 #include <wx/notebook.h>
+#include <wx/panel.h>
 #include <wx/scrolwin.h>
 #include <wx/sizer.h>
 #include <wx/splitter.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
+#include <wx/tglbtn.h>
 
 namespace vna {
 
@@ -32,9 +36,52 @@ struct ManualYRange {
     bool initialized = false;
 };
 
+enum class MultiChViewMode {
+    Single = 0,
+    OverlayActiveSpan = 1,
+    OverlayFullSpan = 2,
+    SplitGrid = 3
+};
+
+struct SavedMarkerState {
+    std::vector<PlotMarker> markers;
+    int activeIdx = 0;
+};
+
+struct GuiChannelState {
+    VnaChannelCore core;
+    std::vector<ImpedancePoint> currentImp;
+
+    int vnaFormatIdx = 0;
+    bool showS11 = true;
+    bool showS21 = true;
+    bool showRef = true;
+    bool showUngated = true;
+    bool vnaLogX = false;
+    bool impLogX = true;
+    int impModelIdx = 0;
+    int impPlotModeIdx = 0;
+    int tdrWinIdx = 1;
+    int tdrModeIdx = 0;
+
+    std::array<ManualYRange, 7> vnaYRanges{};
+    std::array<ManualYRange, 4> impY1Ranges{};
+    std::array<ManualYRange, 4> impY2Ranges{};
+    ManualYRange tdrYRange{true, -1.0, 1.0, false};
+
+    SavedMarkerState vnaMarkers;
+    SavedMarkerState impMarkers;
+    SavedMarkerState tdrMarkers;
+    int smithMarkerIdx = -1;
+
+    void initDefaultScales();
+    void resetAll(int defaultPoints = 201, bool defaultSweepEnabled = false);
+    void copyFrom(const GuiChannelState& src, bool includeCalibration);
+};
+
 class MainFrame : public wxFrame {
 public:
-    explicit MainFrame(const wxString& title);
+    explicit MainFrame(const wxString& title, bool smokeTestMode = false);
     ~MainFrame() override;
 
     void applyLanguage(Lang lang);
@@ -54,7 +101,24 @@ private:
         CaptureThru
     };
 
+    struct ChannelSweepJob {
+        int chIdx = 0;
+        double startHz = 1e6;
+        double stopHz = 150e6;
+        int points = 201;
+        int averages = 1;
+        int ifbwHz = 0;
+        SweepSpacing spacing = SweepSpacing::Linear;
+    };
+
+    GuiChannelState& activeCh() { return channels_[activeChannel_]; }
+    const GuiChannelState& activeCh() const { return channels_[activeChannel_]; }
+    VnaChannelCore& activeCore() { return channels_[activeChannel_].core; }
+    const VnaChannelCore& activeCore() const { return channels_[activeChannel_].core; }
+
     void createMenus();
+    void rebuildChannelCopyMenu();
+    void rebuildQuickSlotsMenu();
     void createLayout();
     wxScrolledWindow* createLeftControlPanel(wxWindow* parent);
     void updateLeftPanelLayout();
@@ -63,17 +127,40 @@ private:
     wxWindow* createTdrTab(wxWindow* parent);
     wxWindow* createTableTab(wxWindow* parent);
 
+    void switchActiveChannel(int newChIdx);
+    void saveUiToChannel(int chIdx);
+    void loadChannelToUi(int chIdx);
+    void copyChannelTo(int srcIdx, int dstIdx, bool includeCal);
+    void resetActiveChannel(bool askConfirm);
+    void updateChannelUiIndicators();
+    void syncSharedSweepConfig();
+    void recomputeChannelData(int chIdx);
+    AppSetupState captureAppSetupState(bool includeCalibration, bool includeWindowGeometry);
+    bool applyAppSetupState(
+        const AppSetupState& state,
+        StateLoadMode mode,
+        bool applyWindowGeometry,
+        std::string& err);
+    void tryRestoreLastSessionOnStartup();
+    void saveLastSessionOnExit();
+    std::vector<int> collectSplitGridChannels() const;
+    bool saveSplitGridPng(const wxString& path);
+
     void refreshPorts();
     bool parseSweepParams(double& startHz, double& stopHz, int& points, int& avg, double& z0);
     int selectedIfbwHz() const;
+    int ifbwHzToChoiceIndex(int ifbwHz) const;
+    SweepSpacing selectedSweepSpacing() const;
+    void flushFocusedCenterSpanFields();
     void syncCenterSpanFromStartStop();
     void syncStartStopFromCenterSpan();
     void startWorker(WorkerTask task);
     void stopWorker();
 
-    void onSweepCompleted(const SweepData& rawSweep, WorkerTask task);
+    void onSweepCompleted(int chIdx, const SweepData& rawSweep, WorkerTask task);
     void recomputeAndRefreshViews(bool refreshTable = true);
     void updateVnaPlots();
+    void updateSplitGridPlots(VnaFormat fmt);
     void updateImpedanceViews();
     void updateTdrView();
     void updateDataTable();
@@ -85,6 +172,15 @@ private:
     void syncVnaScaleControls();
     void syncImpScaleControls();
     void syncTdrScaleControls();
+
+    void onSelectChannelBtn(wxCommandEvent& evt);
+    void onSelectChannelMenu(wxCommandEvent& evt);
+    void onAltSweepToggle(wxCommandEvent& evt);
+    void onAltTargetToggle(wxCommandEvent& evt);
+    void onCopyChannelBtn(wxCommandEvent&);
+    void onCopyChannelMenuItem(wxCommandEvent& evt);
+    void onResetChannelCmd(wxCommandEvent&);
+    void onMultiChViewChanged(wxCommandEvent&);
 
     void onConnectClick(wxCommandEvent&);
     void onRefreshPorts(wxCommandEvent&);
@@ -110,7 +206,19 @@ private:
     void onGateToPeak(wxCommandEvent&);
     void onStartStopKillFocus(wxFocusEvent& evt);
     void onCenterSpanKillFocus(wxFocusEvent& evt);
+    void onSweepFieldTextChanged(wxCommandEvent& evt);
+    void onIfbwChoiceChanged(wxCommandEvent& evt);
+    void onSweepSpacingChanged(wxCommandEvent& evt);
     void onImportTouchstone(wxCommandEvent&);
+    void onSaveState(wxCommandEvent&);
+    void onSaveSettingsOnly(wxCommandEvent&);
+    void onSaveCalStateOnly(wxCommandEvent&);
+    void onRecallState(wxCommandEvent&);
+    void onRecallCalStateOnly(wxCommandEvent&);
+    void onQuickSaveSlot(wxCommandEvent& evt);
+    void onQuickRecallSlot(wxCommandEvent& evt);
+    void onAutoRestoreToggle(wxCommandEvent& evt);
+    void onResetAllSettings(wxCommandEvent&);
     void onExportS1P(wxCommandEvent&);
     void onExportS2P(wxCommandEvent&);
     void onExportCsv(wxCommandEvent&);
@@ -128,32 +236,40 @@ private:
     void onExit(wxCommandEvent&);
     void onClose(wxCloseEvent& evt);
 
-    // Core state
+    // Core & 4-Channel state
     NanoVnaV2 device_;
-    SweepData currentSweep_;
-    SweepData refSweep_;
-    CalibrationData calData_;
-    TimeGateConfig gateCfg_;
-    std::vector<ImpedancePoint> currentImp_;
-    double z0_ = 50.0;
-    bool hasRef_ = false;
-    std::array<ManualYRange, 7> vnaYRanges_{};
-    std::array<ManualYRange, 4> impY1Ranges_{};
-    std::array<ManualYRange, 4> impY2Ranges_{};
-    ManualYRange tdrYRange_{true, -1.0, 1.0, false};
+    std::array<GuiChannelState, kMaxChannels> channels_{};
+    int activeChannel_ = 0;
+    bool altSweepEnabled_ = false;
+    MultiChViewMode multiChViewMode_ = MultiChViewMode::Single;
+    bool smokeTestMode_ = false;
+    bool autoRestoreSession_ = true;
+
     bool updatingFreqFields_ = false;
     bool updatingGateFields_ = false;
     bool updatingScaleFields_ = false;
+    bool updatingChannelUi_ = false;
+
+    mutable std::mutex sweepCfgMutex_;
+    std::array<ChannelSweepJob, kMaxChannels> sharedJobs_{};
+    std::array<bool, kMaxChannels> sharedAltMask_{{true, true, false, false}};
+    std::atomic<bool> sharedAltEnabled_{false};
+    std::atomic<int> sharedActiveCh_{0};
 
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> workerRunning_{false};
+    std::atomic<bool> workerIsContinuous_{false};
     std::atomic<uint64_t> workerGen_{0};
     std::thread worker_;
     std::vector<ComPortInfo> ports_;
 
     // Menus
     wxMenu* fileMenu_ = nullptr;
+    wxMenu* quickSlotsMenu_ = nullptr;
     wxMenu* calMenu_ = nullptr;
+    wxMenu* chanMenu_ = nullptr;
+    wxMenu* chanAltTargetsMenu_ = nullptr;
+    wxMenu* chanCopySubMenu_ = nullptr;
     wxMenu* langMenu_ = nullptr;
     wxMenu* helpMenu_ = nullptr;
 
@@ -166,6 +282,14 @@ private:
     wxButton* btnConnect_ = nullptr;
     wxStaticText* lblConnStatus_ = nullptr;
     wxStaticText* lblDevInfo_ = nullptr;
+
+    wxStaticBoxSizer* chanBox_ = nullptr;
+    std::array<wxToggleButton*, kMaxChannels> btnChan_{};
+    wxCheckBox* chkAltSweep_ = nullptr;
+    std::array<wxCheckBox*, kMaxChannels> chkChanSweep_{};
+    wxButton* btnCopyChan_ = nullptr;
+    wxButton* btnResetChan_ = nullptr;
+    wxStaticText* lblChanSummary_ = nullptr;
 
     wxStaticBoxSizer* sweepBox_ = nullptr;
     wxStaticText* lblStart_ = nullptr;
@@ -182,6 +306,8 @@ private:
     wxTextCtrl* txtAvg_ = nullptr;
     wxStaticText* lblIfbw_ = nullptr;
     wxChoice* ifbwChoice_ = nullptr;
+    wxStaticText* lblSweepSpacing_ = nullptr;
+    wxChoice* sweepSpacingChoice_ = nullptr;
     wxButton* btnSingle_ = nullptr;
     wxButton* btnCont_ = nullptr;
     wxButton* btnStop_ = nullptr;
@@ -205,11 +331,18 @@ private:
 
     // Notebook & Tabs
     wxNotebook* notebook_ = nullptr;
+    wxBoxSizer* vnaTabSizer_ = nullptr;
     wxSplitterWindow* vnaSplitter_ = nullptr;
+    wxPanel* vnaSplitGridPanel_ = nullptr;
+    wxGridSizer* vnaSplitGridSizer_ = nullptr;
+    std::array<XYPlotPanel*, kMaxChannels> splitChPlots_{};
 
     // Tab 1: VNA Overview
     wxStaticText* lblVnaFormat_ = nullptr;
     wxChoice* vnaFormatChoice_ = nullptr;
+    wxStaticText* lblChView_ = nullptr;
+    wxChoice* chViewChoice_ = nullptr;
+    wxCheckBox* chkVnaLogX_ = nullptr;
     wxCheckBox* chkShowS11_ = nullptr;
     wxCheckBox* chkShowS21_ = nullptr;
     wxCheckBox* chkShowRef_ = nullptr;
@@ -230,6 +363,7 @@ private:
     wxChoice* impModelChoice_ = nullptr;
     wxStaticText* lblImpPlotMode_ = nullptr;
     wxChoice* impPlotModeChoice_ = nullptr;
+    wxCheckBox* chkImpLogX_ = nullptr;
     wxCheckBox* chkImpAutoY1_ = nullptr;
     wxStaticText* lblImpY1Min_ = nullptr;
     wxTextCtrl* txtImpY1Min_ = nullptr;

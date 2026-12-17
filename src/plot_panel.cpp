@@ -22,7 +22,17 @@ constexpr double kPi = 3.14159265358979323846;
 
 double interpYAtX(const std::vector<double>& xs, const std::vector<double>& ys, double x) {
     if (xs.empty() || ys.empty()) return std::numeric_limits<double>::quiet_NaN();
-    if (x <= xs.front() || xs.size() == 1) return ys.front();
+    if (xs.size() == 1) {
+        double tol = std::max(1e-9, std::abs(xs[0]) * 1e-6);
+        return (std::abs(x - xs[0]) <= tol) ? ys[0] : std::numeric_limits<double>::quiet_NaN();
+    }
+    const double xFront = std::min(xs.front(), xs.back());
+    const double xBack = std::max(xs.front(), xs.back());
+    const double tol = std::max(1e-9, (xBack - xFront) * 1e-6);
+    if (x < xFront - tol || x > xBack + tol) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (x <= xs.front()) return ys.front();
     if (x >= xs.back()) return ys.back();
     auto it = std::lower_bound(xs.begin(), xs.end(), x);
     size_t idx = static_cast<size_t>(it - xs.begin());
@@ -103,6 +113,14 @@ double XYPlotPanel::markerX(int idx) const {
     return 0.0;
 }
 
+void XYPlotPanel::setMarkersState(const std::vector<PlotMarker>& markers, int activeIdx) {
+    if (markers.size() == markers_.size()) {
+        markers_ = markers;
+    }
+    activeMarker_ = std::clamp(activeIdx, 0, static_cast<int>(markers_.size()) - 1);
+    Refresh(false);
+}
+
 void XYPlotPanel::clearMarkers() {
     for (auto& m : markers_) {
         m.active = false;
@@ -140,12 +158,22 @@ void XYPlotPanel::renderToDC(wxDC& dc, int width, int height) {
     wxFont smallFont(8, wxFONTFAMILY_SWISS, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL);
 
     // Compute bounds first so tick generation can size margins dynamically
-    double xMin = std::numeric_limits<double>::infinity();
-    double xMax = -std::numeric_limits<double>::infinity();
+    const bool hasFixedX = !cfg_.autoX &&
+                           std::isfinite(cfg_.xMinFixed) &&
+                           std::isfinite(cfg_.xMaxFixed) &&
+                           cfg_.xMaxFixed > cfg_.xMinFixed &&
+                           (!cfg_.logX || cfg_.xMinFixed > 0.0);
+    double xMin = hasFixedX ? cfg_.xMinFixed : std::numeric_limits<double>::infinity();
+    double xMax = hasFixedX ? cfg_.xMaxFixed : -std::numeric_limits<double>::infinity();
     double y1Min = cfg_.autoY1 ? std::numeric_limits<double>::infinity() : cfg_.y1Min;
     double y1Max = cfg_.autoY1 ? -std::numeric_limits<double>::infinity() : cfg_.y1Max;
     double y2Min = cfg_.autoY2 ? std::numeric_limits<double>::infinity() : cfg_.y2Min;
     double y2Max = cfg_.autoY2 ? -std::numeric_limits<double>::infinity() : cfg_.y2Max;
+    double y1MinAll = y1Min;
+    double y1MaxAll = y1Max;
+    double y2MinAll = y2Min;
+    double y2MaxAll = y2Max;
+    const double fixedXTol = hasFixedX ? std::max(1e-9, (cfg_.xMaxFixed - cfg_.xMinFixed) * 1e-4) : 0.0;
 
     for (const auto& s : series_) {
         size_t n = std::min(s.x.size(), s.y.size());
@@ -154,21 +182,41 @@ void XYPlotPanel::renderToDC(wxDC& dc, int width, int height) {
             double yv = s.y[i];
             if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
             if (cfg_.logX && xv <= 0.0) continue;
-            xMin = std::min(xMin, xv);
-            xMax = std::max(xMax, xv);
+            if (!hasFixedX) {
+                xMin = std::min(xMin, xv);
+                xMax = std::max(xMax, xv);
+            }
+            const bool inXWindow = !hasFixedX ||
+                                   (xv >= cfg_.xMinFixed - fixedXTol && xv <= cfg_.xMaxFixed + fixedXTol);
 
             if (s.secondaryY && cfg_.hasY2) {
                 if (cfg_.autoY2) {
-                    y2Min = std::min(y2Min, yv);
-                    y2Max = std::max(y2Max, yv);
+                    y2MinAll = std::min(y2MinAll, yv);
+                    y2MaxAll = std::max(y2MaxAll, yv);
+                    if (inXWindow) {
+                        y2Min = std::min(y2Min, yv);
+                        y2Max = std::max(y2Max, yv);
+                    }
                 }
             } else {
                 if (cfg_.autoY1 && (!cfg_.logY1 || yv > 0.0)) {
-                    y1Min = std::min(y1Min, yv);
-                    y1Max = std::max(y1Max, yv);
+                    y1MinAll = std::min(y1MinAll, yv);
+                    y1MaxAll = std::max(y1MaxAll, yv);
+                    if (inXWindow) {
+                        y1Min = std::min(y1Min, yv);
+                        y1Max = std::max(y1Max, yv);
+                    }
                 }
             }
         }
+    }
+    if (cfg_.autoY1 && (!std::isfinite(y1Min) || !std::isfinite(y1Max))) {
+        y1Min = y1MinAll;
+        y1Max = y1MaxAll;
+    }
+    if (cfg_.autoY2 && (!std::isfinite(y2Min) || !std::isfinite(y2Max))) {
+        y2Min = y2MinAll;
+        y2Max = y2MaxAll;
     }
 
     if (!std::isfinite(xMin) || !std::isfinite(xMax) || xMax <= xMin) {
@@ -316,6 +364,7 @@ void XYPlotPanel::renderToDC(wxDC& dc, int width, int height) {
         const wxPen majorLogPen(wxColour(210, 218, 228), 1);
         for (const auto& t : xTicks) {
             int px = static_cast<int>(std::llround(mapXFn(t.value)));
+            if (px < plotRect_.x - 1 || px > plotRect_.GetRight() + 1) continue;
             dc.SetPen((cfg_.logX && t.major) ? majorLogPen : gridPen);
             dc.DrawLine(px, plotRect_.y, px, plotRect_.GetBottom());
             if (!t.label.empty()) {
@@ -571,13 +620,19 @@ void XYPlotPanel::renderToDC(wxDC& dc, int width, int height) {
             ly += 16;
         }
     }
+
+    if (cfg_.activeBorder && width > 4 && height > 4) {
+        dc.SetBrush(*wxTRANSPARENT_BRUSH);
+        dc.SetPen(wxPen(cfg_.activeBorderColor, 2));
+        dc.DrawRectangle(1, 1, width - 2, height - 2);
+    }
 }
 
 double XYPlotPanel::mapX(double xv) const {
     if (cfg_.logX) {
         double lx0 = std::log10(std::max(1e-12, xMin_));
         double lx1 = std::log10(std::max(1e-12, xMax_));
-        double lx = std::log10(std::max(xv, std::max(1e-12, xMin_)));
+        double lx = std::log10(std::max(1e-12, xv));
         return plotRect_.x + (lx - lx0) / std::max(1e-9, lx1 - lx0) * plotRect_.width;
     }
     return plotRect_.x + (xv - xMin_) / std::max(1e-12, xMax_ - xMin_) * plotRect_.width;
@@ -659,6 +714,9 @@ void XYPlotPanel::updateBandFromPixel(int px) {
 }
 
 void XYPlotPanel::onMouseDown(wxMouseEvent& evt) {
+    if (onActivated_) {
+        onActivated_();
+    }
     if (!plotRect_.Contains(evt.GetPosition())) return;
     DragMode bandHit = hitTestBand(evt.GetX());
     if (bandHit != DragMode::None) {
@@ -760,6 +818,9 @@ void XYPlotPanel::onRightDown(wxMouseEvent& evt) {
         markers_[rmIdx].active = false;
         activeMarker_ = 0;
         Refresh(false);
+        if (onMarkerChanged_) {
+            onMarkerChanged_(activeMarker_, markers_[activeMarker_].x);
+        }
     }
 }
 
@@ -790,6 +851,11 @@ void SmithChartPanel::setTitle(const wxString& title) {
     Refresh(false);
 }
 
+void SmithChartPanel::setActiveTraceLabel(const wxString& label) {
+    activeLegendName_ = label;
+    Refresh(false);
+}
+
 void SmithChartPanel::setData(
     const std::vector<double>& freqHz,
     const std::vector<Complex>& s11,
@@ -806,6 +872,11 @@ void SmithChartPanel::setData(
     } else if (markerIdx_ < 0 || markerIdx_ >= static_cast<int>(s11_.size())) {
         markerIdx_ = static_cast<int>(s11_.size() / 2);
     }
+    Refresh(false);
+}
+
+void SmithChartPanel::setOverlayTraces(std::vector<SmithOverlayTrace> overlays) {
+    overlays_ = std::move(overlays);
     Refresh(false);
 }
 
@@ -934,6 +1005,20 @@ void SmithChartPanel::renderToDC(wxDC& dc, int width, int height) {
             gc->StrokePath(rpath);
         }
 
+        // Overlay channel traces
+        for (const auto& ov : overlays_) {
+            if (ov.s11.size() < 2) continue;
+            wxGraphicsPath opath = gc->CreatePath();
+            for (size_t i = 0; i < ov.s11.size(); ++i) {
+                double px = cx_ + ov.s11[i].real() * radius_;
+                double py = cy_ - ov.s11[i].imag() * radius_;
+                if (i == 0) opath.MoveToPoint(px, py);
+                else opath.AddLineToPoint(px, py);
+            }
+            gc->SetPen(wxPen(ov.color, 2));
+            gc->StrokePath(opath);
+        }
+
         // Main S11 trace
         if (s11_.size() >= 2) {
             wxGraphicsPath path = gc->CreatePath();
@@ -958,6 +1043,17 @@ void SmithChartPanel::renderToDC(wxDC& dc, int width, int height) {
         dc.SetPen(wxPen(wxColour(95, 105, 120), 2));
         dc.DrawCircle(cx_, cy_, radius_);
         dc.DrawLine(cx_ - radius_, cy_, cx_ + radius_, cy_);
+        for (const auto& ov : overlays_) {
+            if (ov.s11.size() < 2) continue;
+            dc.SetPen(wxPen(ov.color, 1));
+            for (size_t i = 1; i < ov.s11.size(); ++i) {
+                int x0 = cx_ + static_cast<int>(std::llround(ov.s11[i - 1].real() * radius_));
+                int y0 = cy_ - static_cast<int>(std::llround(ov.s11[i - 1].imag() * radius_));
+                int x1 = cx_ + static_cast<int>(std::llround(ov.s11[i].real() * radius_));
+                int y1 = cy_ - static_cast<int>(std::llround(ov.s11[i].imag() * radius_));
+                dc.DrawLine(x0, y0, x1, y1);
+            }
+        }
         if (s11_.size() >= 2) {
             dc.SetPen(wxPen(wxColour(0, 114, 189), 2));
             for (size_t i = 1; i < s11_.size(); ++i) {
@@ -1000,6 +1096,38 @@ void SmithChartPanel::renderToDC(wxDC& dc, int width, int height) {
         wxString info = wxString::FromUTF8(oss.str().c_str());
         wxSize isz = dc.GetTextExtent(info);
         dc.DrawText(info, std::max(8, (width - isz.x) / 2), height - 28);
+    }
+
+    if (!overlays_.empty()) {
+        dc.SetFont(smallFont);
+        const wxString actLbl = activeLegendName_.empty() ? wxString(wxT("Active S11")) : activeLegendName_;
+        const bool hasAct = (s11_.size() >= 2);
+        int maxW = hasAct ? dc.GetTextExtent(actLbl).x : 0;
+        for (const auto& ov : overlays_) {
+            maxW = std::max(maxW, dc.GetTextExtent(ov.name).x);
+        }
+        const int rowCount = static_cast<int>(overlays_.size()) + (hasAct ? 1 : 0);
+        int boxW = maxW + 30;
+        int boxX = std::max(6, width - boxW - 8);
+        int ly = topPad;
+        int boxH = rowCount * 15 + 6;
+        dc.SetBrush(wxBrush(wxColour(255, 255, 255)));
+        dc.SetPen(wxPen(wxColour(200, 208, 218), 1));
+        dc.DrawRectangle(boxX, ly - 2, boxW, boxH);
+        if (hasAct) {
+            dc.SetPen(wxPen(wxColour(0, 114, 189), 2));
+            dc.DrawLine(boxX + 5, ly + 7, boxX + 21, ly + 7);
+            dc.SetTextForeground(wxColour(30, 35, 45));
+            dc.DrawText(actLbl, boxX + 25, ly);
+            ly += 15;
+        }
+        for (const auto& ov : overlays_) {
+            dc.SetPen(wxPen(ov.color, 2));
+            dc.DrawLine(boxX + 5, ly + 7, boxX + 21, ly + 7);
+            dc.SetTextForeground(wxColour(30, 35, 45));
+            dc.DrawText(ov.name, boxX + 25, ly);
+            ly += 15;
+        }
     }
 }
 

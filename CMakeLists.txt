@@ -4,7 +4,17 @@ if(CMAKE_GENERATOR MATCHES "Visual Studio")
     message(FATAL_ERROR "Visual Studio / MSVC generators are disabled for this project. Use MinGW-w64 g++ (e.g. run build.bat or configure with -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++).")
 endif()
 
-project(NanoLite_VNA_Suite VERSION 1.1.0 LANGUAGES C CXX)
+# Extract Calendar Version (Ver. yyyymmdd.n -> YYYY.M.D.N) from src/app_version.hpp
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/app_version.hpp" _APP_VER_HDR)
+string(REGEX MATCH "#define[ \t]+NANOLITE_VER_YEAR[ \t]+([0-9]+)" _ "${_APP_VER_HDR}")
+set(_NANOLITE_VER_Y "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+NANOLITE_VER_MONTH[ \t]+([0-9]+)" _ "${_APP_VER_HDR}")
+set(_NANOLITE_VER_M "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+NANOLITE_VER_DAY[ \t]+([0-9]+)" _ "${_APP_VER_HDR}")
+set(_NANOLITE_VER_D "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+NANOLITE_VER_REV[ \t]+([0-9]+)" _ "${_APP_VER_HDR}")
+set(_NANOLITE_VER_R "${CMAKE_MATCH_1}")
+project(NanoLite_VNA_Suite VERSION "${_NANOLITE_VER_Y}.${_NANOLITE_VER_M}.${_NANOLITE_VER_D}.${_NANOLITE_VER_R}" LANGUAGES C CXX)
 
 if(MSVC OR (WIN32 AND NOT MINGW))
     message(FATAL_ERROR "MSVC and non-MinGW Windows compilers are disabled for this project. Use MinGW-w64 g++ (e.g. run build.bat or pass -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++).")
@@ -72,6 +82,7 @@ add_library(vna_core STATIC
     src/cal_kit.cpp
     src/trl_cal.cpp
     src/vna_math.cpp
+    src/vna_state.cpp
     src/manual_render.cpp
     src/serial_win32.cpp
     src/nanovna_v2.cpp
@@ -98,7 +109,7 @@ target_compile_options(vna_mcp_core PRIVATE -O2 -Wall -Wextra -finput-charset=UT
 set_source_files_properties(
     resources/app.rc
     PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/app_icon.ico;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/app_version.hpp"
 )
 add_executable(NanoLiteVNA WIN32
     src/main.cpp
@@ -214,9 +225,10 @@ else()
 endif()
 
 # Standalone static console MCP server (build/NanoLiteVNA_MCP.exe)
-add_executable(NanoLiteVNA_MCP src/mcp_main.cpp)
+add_executable(NanoLiteVNA_MCP src/mcp_main.cpp resources/app.rc)
+target_compile_definitions(NanoLiteVNA_MCP PRIVATE NANOLITE_IS_MCP)
 target_link_libraries(NanoLiteVNA_MCP PRIVATE vna_mcp_core)
-target_compile_options(NanoLiteVNA_MCP PRIVATE -O2 -Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8)
+target_compile_options(NanoLiteVNA_MCP PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2 -Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8>)
 target_link_options(NanoLiteVNA_MCP PRIVATE -static -static-libgcc -static-libstdc++)
 
 # Unit & Hardware Test Executable (build/vna_core_tests.exe)

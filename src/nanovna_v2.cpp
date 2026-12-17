@@ -120,6 +120,105 @@ uint8_t ifbwHzToV2Reg40(int ifbwHz) {
     return static_cast<uint8_t>(std::clamp(mult, 1LL, 80LL));
 }
 
+std::vector<SweepSegmentPlan> buildSweepSegments(
+    double startHz,
+    double stopHz,
+    int totalPoints,
+    SweepSpacing spacing,
+    int segLimit) {
+    std::vector<SweepSegmentPlan> plans;
+    if (totalPoints < 2 || !std::isfinite(startHz) || !std::isfinite(stopHz) || stopHz <= startHz) {
+        return plans;
+    }
+
+    const int maxPts = std::max(2, segLimit);
+
+    auto appendLinearChunks = [&](double subStart, double subStep, int subPoints) {
+        int offset = 0;
+        while (offset < subPoints) {
+            const int rem = subPoints - offset;
+            int chunkPts = std::min(maxPts, rem);
+            if (maxPts >= 3 && rem > maxPts && (rem - chunkPts) == 1) {
+                chunkPts = maxPts - 1;
+            }
+            const double cStart = subStart + static_cast<double>(offset) * subStep;
+            const double cStop = cStart + static_cast<double>(chunkPts - 1) * subStep;
+            plans.push_back({cStart, cStop, subStep, chunkPts});
+            offset += chunkPts;
+        }
+    };
+
+    const int totalIntervals = totalPoints - 1;
+    const bool useLog = (spacing == SweepSpacing::Log) &&
+                        (startHz > 0.0) &&
+                        ((stopHz / startHz) > 1.5) &&
+                        (totalPoints > 4);
+
+    if (!useLog) {
+        const double stepHz = (stopHz - startHz) / static_cast<double>(totalIntervals);
+        appendLinearChunks(startHz, stepHz, totalPoints);
+        return plans;
+    }
+
+    const double decades = std::log10(stopHz / startHz);
+    const int kIdeal = std::max(2, static_cast<int>(std::llround(3.0 * decades)));
+    const int kThrottleCap = std::min(24, std::max(2, totalIntervals / 8));
+    const int kHardCap = totalIntervals / 2;
+    const int numBands = std::clamp(kIdeal, 2, std::min(kThrottleCap, kHardCap));
+
+    const bool integerHzSafe = (stopHz - startHz) >= static_cast<double>(totalIntervals);
+    const double qStartHz = integerHzSafe ? std::round(startHz) : startHz;
+    const double qStopHz = integerHzSafe ? std::round(stopHz) : stopHz;
+    const double ratio = qStopHz / qStartHz;
+    double prevEndHz = qStartHz;
+    int remainingIntervals = totalIntervals;
+
+    for (int k = 0; k < numBands; ++k) {
+        const int m = ((k + 1) * totalIntervals) / numBands - (k * totalIntervals) / numBands;
+        remainingIntervals -= m;
+        const bool isFirst = (k == 0);
+        const bool isLast = (k + 1 == numBands);
+        const int bandPts = isFirst ? (m + 1) : m;
+        const double targetEnd = isLast
+            ? qStopHz
+            : (qStartHz * std::pow(ratio, static_cast<double>(k + 1) / static_cast<double>(numBands)));
+
+        double stepHz = 0.0;
+        double bandStartHz = 0.0;
+        if (!integerHzSafe) {
+            stepHz = (targetEnd - prevEndHz) / static_cast<double>(m);
+            bandStartHz = isFirst ? qStartHz : (prevEndHz + stepHz);
+            prevEndHz = isLast ? qStopHz : (bandStartHz + static_cast<double>(bandPts - 1) * stepHz);
+        } else if (!isLast) {
+            const double rawStep = (targetEnd - prevEndHz) / static_cast<double>(m);
+            double qStep = std::max(1.0, std::floor(rawStep + 0.5));
+            const double maxAllowedEnd = qStopHz - static_cast<double>(remainingIntervals);
+            const double maxStep = std::floor((maxAllowedEnd - prevEndHz) / static_cast<double>(m));
+            if (maxStep >= 1.0 && qStep > maxStep) {
+                qStep = maxStep;
+            }
+            stepHz = std::max(1.0, qStep);
+            bandStartHz = isFirst ? qStartHz : (prevEndHz + stepHz);
+            prevEndHz = bandStartHz + static_cast<double>(bandPts - 1) * stepHz;
+        } else {
+            const double availSpan = qStopHz - prevEndHz;
+            const double floorStep = std::floor(availSpan / static_cast<double>(m));
+            if (floorStep >= static_cast<double>(m)) {
+                stepHz = floorStep;
+                bandStartHz = qStopHz - static_cast<double>(m - 1) * stepHz;
+            } else {
+                stepHz = std::max(1.0, std::floor(availSpan / static_cast<double>(m) + 0.5));
+                bandStartHz = prevEndHz + stepHz;
+            }
+            prevEndHz = bandStartHz + static_cast<double>(bandPts - 1) * stepHz;
+        }
+
+        appendLinearChunks(bandStartHz, stepHz, bandPts);
+    }
+
+    return plans;
+}
+
 V2FifoSegmentAccumulator::V2FifoSegmentAccumulator(int points, int averages, int maxResets)
     : points_(std::max(0, points)),
       averages_(std::clamp(averages, 1, 255)),
@@ -963,7 +1062,8 @@ bool NanoVnaV2::sweep(
     SweepData& outSweep,
     std::string& err,
     const std::atomic<bool>* cancelFlag,
-    const std::function<void(int done, int total)>& progressCb) {
+    const std::function<void(int done, int total)>& progressCb,
+    SweepSpacing spacing) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!connected_) {
         err = "Not connected to NanoVNA.";
@@ -978,10 +1078,15 @@ bool NanoVnaV2::sweep(
         return false;
     }
 
-    const double stepHz = (stopHz - startHz) / static_cast<double>(points - 1);
     const int segLimit = (info_.protocol == VnaProtocol::TextShellH)
-                             ? std::max(1, info_.maxSegmentPoints)
+                             ? std::max(2, info_.maxSegmentPoints)
                              : kMaxPointsPerSegment;
+    const std::vector<SweepSegmentPlan> segments =
+        buildSweepSegments(startHz, stopHz, points, spacing, segLimit);
+    if (segments.empty()) {
+        err = "Failed to build sweep segment plan.";
+        return false;
+    }
 
     SweepData result;
     result.freqHz.reserve(static_cast<size_t>(points));
@@ -989,21 +1094,18 @@ bool NanoVnaV2::sweep(
     result.s21Raw.reserve(static_cast<size_t>(points));
 
     int done = 0;
-    while (done < points) {
+    for (const auto& seg : segments) {
         if (cancelFlag != nullptr && cancelFlag->load()) {
             err = "Sweep cancelled.";
             return false;
         }
-        int segPoints = std::min(segLimit, points - done);
-        double segStart = startHz + static_cast<double>(done) * stepHz;
-        double segStop = startHz + static_cast<double>(done + segPoints - 1) * stepHz;
 
         bool ok = false;
         if (info_.protocol == VnaProtocol::TextShellH) {
             ok = sweepSegmentText(
-                segStart,
-                segStop,
-                segPoints,
+                seg.startHz,
+                seg.stopHz,
+                seg.points,
                 averages,
                 result.freqHz,
                 result.s11Raw,
@@ -1012,9 +1114,9 @@ bool NanoVnaV2::sweep(
                 cancelFlag);
         } else {
             ok = sweepSegment(
-                segStart,
-                stepHz,
-                segPoints,
+                seg.startHz,
+                seg.stepHz,
+                seg.points,
                 averages,
                 result.freqHz,
                 result.s11Raw,
@@ -1025,7 +1127,7 @@ bool NanoVnaV2::sweep(
         if (!ok) {
             return false;
         }
-        done += segPoints;
+        done += seg.points;
         if (progressCb) {
             progressCb(done, points);
         }

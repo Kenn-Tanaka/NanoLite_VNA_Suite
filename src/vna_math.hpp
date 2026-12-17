@@ -35,6 +35,11 @@ enum class WindowType {
     Blackman
 };
 
+enum class SweepSpacing {
+    Linear = 0,
+    Log = 1
+};
+
 struct SweepData {
     std::vector<double> freqHz;
     std::vector<Complex> s11Raw;
@@ -88,6 +93,8 @@ struct CalibrationData {
     void setStandard(char type, const SweepData& sweep);
     void applyTier1Only(SweepData& sweep, double sysZ0Ohm = 0.0) const;
     void apply(SweepData& sweep, double sysZ0Ohm = 0.0) const;
+    JsonValue toJson() const;
+    bool fromJson(const JsonValue& j, const std::string& baseDirUtf8, std::string& err);
     bool saveToFile(const std::string& path, std::string& err) const;
     bool loadFromFile(const std::string& path, std::string& err);
 };

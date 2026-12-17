@@ -2,8 +2,11 @@
 
 #include "json_mini.hpp"
 #include "nanovna_v2.hpp"
+#include "vna_channel.hpp"
 #include "vna_math.hpp"
+#include "vna_state.hpp"
 
+#include <array>
 #include <optional>
 #include <string>
 
@@ -11,7 +14,7 @@ namespace vna {
 
 class McpServer {
 public:
-    McpServer() = default;
+    McpServer();
     ~McpServer();
 
     McpServer(const McpServer&) = delete;
@@ -25,12 +28,18 @@ public:
 private:
     JsonValue buildToolsList() const;
     JsonValue dispatchTool(const std::string& name, const JsonValue& args, bool& isError);
-    void recomputeSweep();
+    bool resolveChannelArg(
+        const JsonValue& args,
+        int& outIdx,
+        std::string& outErr,
+        bool allowStringSParamOnChannelKey = false) const;
+    JsonValue buildChannelsOverviewJson() const;
 
     JsonValue toolListPorts();
     JsonValue toolConnect(const JsonValue& args, bool& isError);
     JsonValue toolDisconnect();
-    JsonValue toolGetStatus();
+    JsonValue toolGetStatus(const JsonValue& args, bool& isError);
+    JsonValue toolConfigureChannel(const JsonValue& args, bool& isError);
     JsonValue toolSetIfbw(const JsonValue& args, bool& isError);
     JsonValue toolSweep(const JsonValue& args, bool& isError);
     JsonValue toolGetTrace(const JsonValue& args, bool& isError);
@@ -46,18 +55,14 @@ private:
     JsonValue toolImportTouchstone(const JsonValue& args, bool& isError);
     JsonValue toolExportTouchstone(const JsonValue& args, bool& isError);
     JsonValue toolExportCsv(const JsonValue& args, bool& isError);
+    JsonValue toolSaveState(const JsonValue& args, bool& isError);
+    JsonValue toolLoadState(const JsonValue& args, bool& isError);
 
     NanoVnaV2 device_;
-    SweepData currentSweep_;
-    CalibrationData calData_;
-    TimeGateConfig gateCfg_;
-    double z0_ = 50.0;
-    int currentIfbwHz_ = 0;
-    double lastStartMHz_ = 1.0;
-    double lastStopMHz_ = 150.0;
-    int lastPoints_ = 101;
-    int lastAverages_ = 1;
-    ImpedanceMethod lastImpMethod_ = ImpedanceMethod::S11_Reflection;
+    std::array<VnaChannelCore, kMaxChannels> channels_{};
+    int activeChannel_ = 0;
+    int hardwareIfbwHz_ = 0;
+    bool hardwareIfbwInitialized_ = false;
 };
 
 }  // namespace vna

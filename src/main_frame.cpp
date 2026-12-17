@@ -1,9 +1,12 @@
 #include "main_frame.hpp"
+#include "app_version.hpp"
 #include "cal_dialog.hpp"
 #include "manual_dialog.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
 #include <wx/aboutdlg.h>
@@ -26,6 +29,21 @@ namespace {
 
 enum {
     ID_IMPORT_TOUCHSTONE = wxID_HIGHEST + 1,
+    ID_STATE_SAVE,
+    ID_STATE_RECALL,
+    ID_STATE_SAVE_CAL_ONLY,
+    ID_STATE_RECALL_CAL_ONLY,
+    ID_STATE_SAVE_SETTINGS_ONLY,
+    ID_QUICK_SAVE_1,
+    ID_QUICK_SAVE_2,
+    ID_QUICK_SAVE_3,
+    ID_QUICK_SAVE_4,
+    ID_QUICK_RECALL_1,
+    ID_QUICK_RECALL_2,
+    ID_QUICK_RECALL_3,
+    ID_QUICK_RECALL_4,
+    ID_MENU_AUTO_RESTORE,
+    ID_STATE_RESET_ALL,
     ID_EXPORT_S1P,
     ID_EXPORT_S2P,
     ID_EXPORT_CSV,
@@ -40,7 +58,38 @@ enum {
     ID_CAL_APPLY,
     ID_CAL_SAVE,
     ID_CAL_LOAD_FILE,
+    ID_CAL_SAVE_ALL_CH,
+    ID_CAL_LOAD_ALL_CH,
     ID_CAL_KIT_TRL,
+    ID_MENU_CH1,
+    ID_MENU_CH2,
+    ID_MENU_CH3,
+    ID_MENU_CH4,
+    ID_MENU_ALT_SWEEP,
+    ID_MENU_ALT_TGT_1,
+    ID_MENU_ALT_TGT_2,
+    ID_MENU_ALT_TGT_3,
+    ID_MENU_ALT_TGT_4,
+    ID_CHAN_COPY_WITH_CAL_1,
+    ID_CHAN_COPY_WITH_CAL_2,
+    ID_CHAN_COPY_WITH_CAL_3,
+    ID_CHAN_COPY_WITH_CAL_4,
+    ID_CHAN_COPY_NO_CAL_1,
+    ID_CHAN_COPY_NO_CAL_2,
+    ID_CHAN_COPY_NO_CAL_3,
+    ID_CHAN_COPY_NO_CAL_4,
+    ID_MENU_CHAN_RESET,
+    ID_BTN_CH1,
+    ID_BTN_CH2,
+    ID_BTN_CH3,
+    ID_BTN_CH4,
+    ID_CHK_ALT_SWEEP,
+    ID_CHK_ALT_CH1,
+    ID_CHK_ALT_CH2,
+    ID_CHK_ALT_CH3,
+    ID_CHK_ALT_CH4,
+    ID_BTN_COPY_CHAN,
+    ID_BTN_RESET_CHAN,
     ID_LANG_JA,
     ID_LANG_EN,
     ID_HELP_MANUAL,
@@ -52,8 +101,11 @@ enum {
     ID_BTN_STOP,
     ID_BTN_STORE_REF,
     ID_BTN_CLEAR_REF,
+    ID_SWEEP_SPACING,
     ID_CHK_APPLY_CAL,
     ID_VNA_FORMAT,
+    ID_VNA_CH_VIEW,
+    ID_VNA_CHK_LOG_X,
     ID_VNA_CHK_S11,
     ID_VNA_CHK_S21,
     ID_VNA_CHK_REF,
@@ -65,6 +117,7 @@ enum {
     ID_IMP_METHOD,
     ID_IMP_MODEL,
     ID_IMP_PLOT_MODE,
+    ID_IMP_CHK_LOG_X,
     ID_IMP_CHK_AUTO_Y1,
     ID_IMP_Y1_MIN,
     ID_IMP_Y1_MAX,
@@ -89,6 +142,26 @@ enum {
 };
 
 constexpr double kPi = 3.14159265358979323846;
+
+wxColour overlayS11Color(int chIdx) {
+    static const wxColour kColors[kMaxChannels] = {
+        wxColour(43, 108, 176),   // Ch1 Steel Blue
+        wxColour(13, 148, 136),   // Ch2 Teal Green
+        wxColour(124, 58, 237),   // Ch3 Violet
+        wxColour(180, 83, 9)      // Ch4 Amber
+    };
+    return kColors[std::clamp(chIdx, 0, kMaxChannels - 1)];
+}
+
+wxColour overlayS21Color(int chIdx) {
+    static const wxColour kColors[kMaxChannels] = {
+        wxColour(192, 86, 33),    // Ch1 Terracotta
+        wxColour(101, 163, 13),   // Ch2 Olive Green
+        wxColour(192, 38, 211),   // Ch3 Magenta
+        wxColour(225, 29, 72)     // Ch4 Rose
+    };
+    return kColors[std::clamp(chIdx, 0, kMaxChannels - 1)];
+}
 
 void setChoiceItemsKeepingSelection(wxChoice* choice, const std::vector<wxString>& labels) {
     if (!choice) return;
@@ -182,11 +255,19 @@ bool tryParseYRange(
     return true;
 }
 
+std::vector<PlotMarker> makeDefaultInactiveMarkers() {
+    std::vector<PlotMarker> m(4);
+    m[0].color = wxColour(215, 38, 38);
+    m[1].color = wxColour(20, 140, 60);
+    m[2].color = wxColour(170, 50, 200);
+    m[3].color = wxColour(210, 120, 0);
+    return m;
+}
+
 }  // namespace
 
-MainFrame::MainFrame(const wxString& title)
-    : wxFrame(nullptr, wxID_ANY, title, wxDefaultPosition, wxDefaultSize) {
-    vnaYRanges_ = {{
+void GuiChannelState::initDefaultScales() {
+    vnaYRanges = {{
         {true, -80.0, 10.0, false},
         {true, 0.0, 1.2, false},
         {true, -180.0, 180.0, false},
@@ -195,18 +276,76 @@ MainFrame::MainFrame(const wxString& title)
         {true, 0.0, 80.0, false},
         {true, -50.0, 50.0, false},
     }};
-    impY1Ranges_ = {{
+    impY1Ranges = {{
         {true, 1.0, 1000.0, false},
         {true, -100.0, 500.0, false},
         {true, 0.0, 100.0, false},
         {true, 0.0, 1000.0, false},
     }};
-    impY2Ranges_ = {{
+    impY2Ranges = {{
         {true, -180.0, 180.0, false},
         {true, -500.0, 500.0, false},
         {true, 0.0, 200.0, false},
         {true, 0.0, 1.0, false},
     }};
+    tdrYRange = {true, -1.0, 1.0, false};
+}
+
+void GuiChannelState::resetAll(int defaultPoints, bool defaultSweepEnabled) {
+    core.resetToDefault(defaultPoints, defaultSweepEnabled);
+    currentImp.clear();
+    vnaFormatIdx = 0;
+    showS11 = true;
+    showS21 = true;
+    showRef = true;
+    showUngated = true;
+    vnaLogX = false;
+    impLogX = true;
+    impModelIdx = 0;
+    impPlotModeIdx = 0;
+    tdrWinIdx = 1;
+    tdrModeIdx = 0;
+    initDefaultScales();
+    vnaMarkers = {makeDefaultInactiveMarkers(), 0};
+    impMarkers = {makeDefaultInactiveMarkers(), 0};
+    tdrMarkers = {makeDefaultInactiveMarkers(), 0};
+    smithMarkerIdx = -1;
+}
+
+void GuiChannelState::copyFrom(const GuiChannelState& src, bool includeCalibration) {
+    const bool keepSweepEnabled = core.sweepEnabled;
+    core.copyFrom(src.core, includeCalibration, false);
+    core.sweepEnabled = keepSweepEnabled;
+    currentImp.clear();
+    vnaFormatIdx = src.vnaFormatIdx;
+    showS11 = src.showS11;
+    showS21 = src.showS21;
+    showRef = src.showRef;
+    showUngated = src.showUngated;
+    vnaLogX = src.vnaLogX;
+    impLogX = src.impLogX;
+    impModelIdx = src.impModelIdx;
+    impPlotModeIdx = src.impPlotModeIdx;
+    tdrWinIdx = src.tdrWinIdx;
+    tdrModeIdx = src.tdrModeIdx;
+    vnaYRanges = src.vnaYRanges;
+    impY1Ranges = src.impY1Ranges;
+    impY2Ranges = src.impY2Ranges;
+    tdrYRange = src.tdrYRange;
+    vnaMarkers = {makeDefaultInactiveMarkers(), 0};
+    impMarkers = {makeDefaultInactiveMarkers(), 0};
+    tdrMarkers = {makeDefaultInactiveMarkers(), 0};
+    smithMarkerIdx = -1;
+}
+
+MainFrame::MainFrame(const wxString& title, bool smokeTestMode)
+    : wxFrame(nullptr, wxID_ANY, title, wxDefaultPosition, wxDefaultSize),
+      smokeTestMode_(smokeTestMode) {
+    for (int i = 0; i < kMaxChannels; ++i) {
+        // Default alternate targets: Ch1 & Ch2 checked so enabling Alt Sweep immediately alternates Ch1/Ch2
+        channels_[i].resetAll(201, i < 2);
+    }
+
     const wxRect workArea = wxDisplay(this).GetClientArea();
     const wxSize margin = FromDIP(wxSize(40, 40));
     const int maxW = std::max(FromDIP(640), workArea.width - margin.x);
@@ -227,11 +366,18 @@ MainFrame::MainFrame(const wxString& title)
     createMenus();
     createLayout();
     CreateStatusBar(2);
-    int widths[2] = {-1, FromDIP(360)};
+    int widths[2] = {-1, FromDIP(380)};
     SetStatusWidths(2, widths);
 
     refreshPorts();
     applyLanguage(Lang::JA);
+    loadChannelToUi(activeChannel_);
+    syncSharedSweepConfig();
+    if (!smokeTestMode_) {
+        tryRestoreLastSessionOnStartup();
+    }
+    rebuildQuickSlotsMenu();
+
     Bind(wxEVT_CLOSE_WINDOW, &MainFrame::onClose, this);
     Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& evt) {
         evt.Skip();
@@ -248,6 +394,17 @@ void MainFrame::createMenus() {
     auto* menuBar = new wxMenuBar();
 
     fileMenu_ = new wxMenu();
+    fileMenu_->Append(ID_STATE_SAVE, wxT("Save Setup (with Cal)...\tCtrl+S"));
+    fileMenu_->Append(ID_STATE_RECALL, wxT("Recall Setup...\tCtrl+O"));
+    fileMenu_->Append(ID_STATE_SAVE_CAL_ONLY, wxT("Save Calibration State Only (All Ch)..."));
+    fileMenu_->Append(ID_STATE_RECALL_CAL_ONLY, wxT("Recall Calibration State Only (All Ch)..."));
+    fileMenu_->Append(ID_STATE_SAVE_SETTINGS_ONLY, wxT("Save Setup Only (No Cal)..."));
+    quickSlotsMenu_ = new wxMenu();
+    fileMenu_->AppendSubMenu(quickSlotsMenu_, wxT("Quick State Slots (1-4)"));
+    fileMenu_->AppendSeparator();
+    fileMenu_->AppendCheckItem(ID_MENU_AUTO_RESTORE, wxT("Restore Last Session on Startup"))->Check(autoRestoreSession_);
+    fileMenu_->Append(ID_STATE_RESET_ALL, wxT("Reset All Settings..."));
+    fileMenu_->AppendSeparator();
     fileMenu_->Append(ID_IMPORT_TOUCHSTONE, wxT("Import"));
     fileMenu_->AppendSeparator();
     fileMenu_->Append(ID_EXPORT_S1P, wxT("Export S1P"));
@@ -272,6 +429,28 @@ void MainFrame::createMenus() {
     calMenu_->AppendSeparator();
     calMenu_->Append(ID_CAL_SAVE, wxT("Save"));
     calMenu_->Append(ID_CAL_LOAD_FILE, wxT("Load"));
+    calMenu_->AppendSeparator();
+    calMenu_->Append(ID_CAL_SAVE_ALL_CH, wxT("Save Calibration State Only (All Ch)..."));
+    calMenu_->Append(ID_CAL_LOAD_ALL_CH, wxT("Recall Calibration State Only (All Ch)..."));
+
+    chanMenu_ = new wxMenu();
+    chanMenu_->AppendRadioItem(ID_MENU_CH1, wxT("Select Ch1\tCtrl+1"))->Check(true);
+    chanMenu_->AppendRadioItem(ID_MENU_CH2, wxT("Select Ch2\tCtrl+2"));
+    chanMenu_->AppendRadioItem(ID_MENU_CH3, wxT("Select Ch3\tCtrl+3"));
+    chanMenu_->AppendRadioItem(ID_MENU_CH4, wxT("Select Ch4\tCtrl+4"));
+    chanMenu_->AppendSeparator();
+    chanMenu_->AppendCheckItem(ID_MENU_ALT_SWEEP, wxT("Alternate Sweep"))->Check(false);
+    chanAltTargetsMenu_ = new wxMenu();
+    for (int i = 0; i < kMaxChannels; ++i) {
+        chanAltTargetsMenu_->AppendCheckItem(ID_MENU_ALT_TGT_1 + i, wxString::Format(wxT("Ch%d"), i + 1))
+            ->Check(channels_[i].core.sweepEnabled);
+    }
+    chanMenu_->AppendSubMenu(chanAltTargetsMenu_, wxT("Targets"));
+    chanMenu_->AppendSeparator();
+    chanCopySubMenu_ = new wxMenu();
+    rebuildChannelCopyMenu();
+    chanMenu_->AppendSubMenu(chanCopySubMenu_, wxT("Copy To"));
+    chanMenu_->Append(ID_MENU_CHAN_RESET, wxT("Reset Channel"));
 
     langMenu_ = new wxMenu();
     langMenu_->AppendRadioItem(ID_LANG_JA, wxT("JA"))->Check(true);
@@ -285,10 +464,20 @@ void MainFrame::createMenus() {
 
     menuBar->Append(fileMenu_, wxT("File"));
     menuBar->Append(calMenu_, wxT("Cal"));
+    menuBar->Append(chanMenu_, wxT("Channel"));
     menuBar->Append(langMenu_, wxT("Language"));
     menuBar->Append(helpMenu_, wxT("Help"));
     SetMenuBar(menuBar);
 
+    Bind(wxEVT_MENU, &MainFrame::onSaveState, this, ID_STATE_SAVE);
+    Bind(wxEVT_MENU, &MainFrame::onRecallState, this, ID_STATE_RECALL);
+    Bind(wxEVT_MENU, &MainFrame::onSaveCalStateOnly, this, ID_STATE_SAVE_CAL_ONLY);
+    Bind(wxEVT_MENU, &MainFrame::onRecallCalStateOnly, this, ID_STATE_RECALL_CAL_ONLY);
+    Bind(wxEVT_MENU, &MainFrame::onSaveSettingsOnly, this, ID_STATE_SAVE_SETTINGS_ONLY);
+    Bind(wxEVT_MENU, &MainFrame::onQuickSaveSlot, this, ID_QUICK_SAVE_1, ID_QUICK_SAVE_4);
+    Bind(wxEVT_MENU, &MainFrame::onQuickRecallSlot, this, ID_QUICK_RECALL_1, ID_QUICK_RECALL_4);
+    Bind(wxEVT_MENU, &MainFrame::onAutoRestoreToggle, this, ID_MENU_AUTO_RESTORE);
+    Bind(wxEVT_MENU, &MainFrame::onResetAllSettings, this, ID_STATE_RESET_ALL);
     Bind(wxEVT_MENU, &MainFrame::onImportTouchstone, this, ID_IMPORT_TOUCHSTONE);
     Bind(wxEVT_MENU, &MainFrame::onExportS1P, this, ID_EXPORT_S1P);
     Bind(wxEVT_MENU, &MainFrame::onExportS2P, this, ID_EXPORT_S2P);
@@ -303,12 +492,72 @@ void MainFrame::createMenus() {
     Bind(wxEVT_MENU, &MainFrame::onOpenCalKitTrlDialog, this, ID_CAL_KIT_TRL);
     Bind(wxEVT_MENU, &MainFrame::onSaveCalFile, this, ID_CAL_SAVE);
     Bind(wxEVT_MENU, &MainFrame::onLoadCalFile, this, ID_CAL_LOAD_FILE);
+    Bind(wxEVT_MENU, &MainFrame::onSaveCalStateOnly, this, ID_CAL_SAVE_ALL_CH);
+    Bind(wxEVT_MENU, &MainFrame::onRecallCalStateOnly, this, ID_CAL_LOAD_ALL_CH);
+
+    Bind(wxEVT_MENU, &MainFrame::onSelectChannelMenu, this, ID_MENU_CH1, ID_MENU_CH4);
+    Bind(wxEVT_MENU, &MainFrame::onAltSweepToggle, this, ID_MENU_ALT_SWEEP);
+    Bind(wxEVT_MENU, &MainFrame::onAltTargetToggle, this, ID_MENU_ALT_TGT_1, ID_MENU_ALT_TGT_4);
+    Bind(wxEVT_MENU, &MainFrame::onCopyChannelMenuItem, this, ID_CHAN_COPY_WITH_CAL_1, ID_CHAN_COPY_NO_CAL_4);
+    Bind(wxEVT_MENU, &MainFrame::onResetChannelCmd, this, ID_MENU_CHAN_RESET);
 
     Bind(wxEVT_MENU, &MainFrame::onLanguageSelect, this, ID_LANG_JA);
     Bind(wxEVT_MENU, &MainFrame::onLanguageSelect, this, ID_LANG_EN);
     Bind(wxEVT_MENU, &MainFrame::onOpenReferenceManual, this, ID_HELP_MANUAL);
     Bind(wxEVT_MENU, &MainFrame::onOpenCalibrationGuide, this, ID_HELP_CAL_GUIDE);
     Bind(wxEVT_MENU, &MainFrame::onAbout, this, wxID_ABOUT);
+}
+
+void MainFrame::rebuildChannelCopyMenu() {
+    if (!chanCopySubMenu_) return;
+    while (chanCopySubMenu_->GetMenuItemCount() > 0) {
+        wxMenuItem* it = chanCopySubMenu_->FindItemByPosition(0);
+        if (!it) break;
+        chanCopySubMenu_->Destroy(it);
+    }
+    for (int i = 0; i < kMaxChannels; ++i) {
+        wxString chName = wxString::Format(wxT("Ch%d"), i + 1);
+        wxMenuItem* itemCal = chanCopySubMenu_->Append(
+            ID_CHAN_COPY_WITH_CAL_1 + i,
+            wxString::Format(tr(StrId::MenuCopyWithCalFmt), chName));
+        itemCal->Enable(i != activeChannel_);
+    }
+    chanCopySubMenu_->AppendSeparator();
+    for (int i = 0; i < kMaxChannels; ++i) {
+        wxString chName = wxString::Format(wxT("Ch%d"), i + 1);
+        wxMenuItem* itemNoCal = chanCopySubMenu_->Append(
+            ID_CHAN_COPY_NO_CAL_1 + i,
+            wxString::Format(tr(StrId::MenuCopyNoCalFmt), chName));
+        itemNoCal->Enable(i != activeChannel_);
+    }
+}
+
+void MainFrame::rebuildQuickSlotsMenu() {
+    if (!quickSlotsMenu_) return;
+    while (quickSlotsMenu_->GetMenuItemCount() > 0) {
+        wxMenuItem* it = quickSlotsMenu_->FindItemByPosition(0);
+        if (!it) break;
+        quickSlotsMenu_->Destroy(it);
+    }
+    const bool busy = workerRunning_.load();
+    for (int i = 0; i < kQuickStateSlots; ++i) {
+        quickSlotsMenu_->Append(
+            ID_QUICK_SAVE_1 + i,
+            wxString::Format(tr(StrId::MenuQuickSaveFmt), i + 1));
+    }
+    quickSlotsMenu_->AppendSeparator();
+    for (int i = 0; i < kQuickStateSlots; ++i) {
+        std::string brief;
+        if (!smokeTestMode_) {
+            brief = summarizeStateFileBrief(defaultQuickSlotPathUtf8(i + 1));
+        }
+        const bool hasSlot = !brief.empty();
+        wxString desc = hasSlot ? wxString::FromUTF8(brief.c_str()) : tr(StrId::QuickSlotEmpty);
+        wxMenuItem* item = quickSlotsMenu_->Append(
+            ID_QUICK_RECALL_1 + i,
+            wxString::Format(tr(StrId::MenuQuickRecallFmt), i + 1, desc));
+        item->Enable(hasSlot && !busy);
+    }
 }
 
 void MainFrame::createLayout() {
@@ -356,7 +605,47 @@ wxScrolledWindow* MainFrame::createLeftControlPanel(wxWindow* parent) {
     connBox_->Add(lblDevInfo_, 0, wxLEFT | wxRIGHT | wxBOTTOM, 4);
     vbox->Add(connBox_, 0, wxEXPAND | wxRIGHT | wxBOTTOM, FromDIP(6));
 
-    // 2. Sweep Box
+    // 2. Channel Box (4-Channel Selector & Alternate Sweep)
+    chanBox_ = new wxStaticBoxSizer(wxVERTICAL, scroll, wxT("Channel"));
+    auto* chBtnGrid = new wxGridSizer(1, kMaxChannels, 4, 4);
+    for (int i = 0; i < kMaxChannels; ++i) {
+        btnChan_[i] = new wxToggleButton(
+            scroll,
+            ID_BTN_CH1 + i,
+            wxString::Format(wxT("Ch%d"), i + 1),
+            wxDefaultPosition,
+            wxDefaultSize,
+            wxBU_EXACTFIT);
+        btnChan_[i]->SetValue(i == 0);
+        chBtnGrid->Add(btnChan_[i], 1, wxEXPAND);
+    }
+    chanBox_->Add(chBtnGrid, 0, wxEXPAND | wxALL, 4);
+
+    auto* altRow = new wxBoxSizer(wxHORIZONTAL);
+    chkAltSweep_ = new wxCheckBox(scroll, ID_CHK_ALT_SWEEP, wxT("Alt Sweep:"));
+    chkAltSweep_->SetValue(false);
+    altRow->Add(chkAltSweep_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+    for (int i = 0; i < kMaxChannels; ++i) {
+        chkChanSweep_[i] = new wxCheckBox(scroll, ID_CHK_ALT_CH1 + i, wxString::Format(wxT("%d"), i + 1));
+        chkChanSweep_[i]->SetValue(channels_[i].core.sweepEnabled);
+        chkChanSweep_[i]->Enable(false);
+        altRow->Add(chkChanSweep_[i], 0, wxALIGN_CENTER_VERTICAL | (i + 1 < kMaxChannels ? wxRIGHT : 0), 5);
+    }
+    chanBox_->Add(altRow, 0, wxLEFT | wxRIGHT | wxBOTTOM, 4);
+
+    auto* chanActGrid = new wxGridSizer(1, 2, 4, 4);
+    btnCopyChan_ = new wxButton(scroll, ID_BTN_COPY_CHAN, wxT("Copy Ch..."), wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
+    btnResetChan_ = new wxButton(scroll, ID_BTN_RESET_CHAN, wxT("Reset Ch"), wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
+    chanActGrid->Add(btnCopyChan_, 1, wxEXPAND);
+    chanActGrid->Add(btnResetChan_, 1, wxEXPAND);
+    chanBox_->Add(chanActGrid, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 4);
+
+    lblChanSummary_ = new wxStaticText(scroll, wxID_ANY, wxT("Ch1"), wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+    lblChanSummary_->SetForegroundColour(wxColour(45, 65, 95));
+    chanBox_->Add(lblChanSummary_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 4);
+    vbox->Add(chanBox_, 0, wxEXPAND | wxRIGHT | wxBOTTOM, FromDIP(6));
+
+    // 3. Sweep Box
     sweepBox_ = new wxStaticBoxSizer(wxVERTICAL, scroll, wxT("Sweep"));
     auto* grid = new wxFlexGridSizer(2, 4, 6);
     grid->AddGrowableCol(1, 1);
@@ -376,6 +665,9 @@ wxScrolledWindow* MainFrame::createLeftControlPanel(wxWindow* parent) {
     lblIfbw_ = new wxStaticText(scroll, wxID_ANY, wxT("IFBW:"));
     ifbwChoice_ = new wxChoice(scroll, wxID_ANY);
     ifbwChoice_->SetMinSize(FromDIP(wxSize(90, -1)));
+    lblSweepSpacing_ = new wxStaticText(scroll, wxID_ANY, wxT("Spacing:"));
+    sweepSpacingChoice_ = new wxChoice(scroll, ID_SWEEP_SPACING);
+    sweepSpacingChoice_->SetMinSize(FromDIP(wxSize(90, -1)));
 
     grid->Add(lblStart_, 0, wxALIGN_CENTER_VERTICAL);
     grid->Add(txtStartMHz_, 1, wxEXPAND);
@@ -391,6 +683,8 @@ wxScrolledWindow* MainFrame::createLeftControlPanel(wxWindow* parent) {
     grid->Add(txtAvg_, 1, wxEXPAND);
     grid->Add(lblIfbw_, 0, wxALIGN_CENTER_VERTICAL);
     grid->Add(ifbwChoice_, 1, wxEXPAND);
+    grid->Add(lblSweepSpacing_, 0, wxALIGN_CENTER_VERTICAL);
+    grid->Add(sweepSpacingChoice_, 1, wxEXPAND);
     sweepBox_->Add(grid, 0, wxEXPAND | wxALL, 4);
 
     auto* sweepBtnGrid = new wxGridSizer(1, 3, 4, 4);
@@ -411,7 +705,7 @@ wxScrolledWindow* MainFrame::createLeftControlPanel(wxWindow* parent) {
     sweepBox_->Add(refGrid, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 4);
     vbox->Add(sweepBox_, 0, wxEXPAND | wxRIGHT | wxBOTTOM, FromDIP(6));
 
-    // 3. Calibration Box
+    // 4. Calibration Box
     calBox_ = new wxStaticBoxSizer(wxVERTICAL, scroll, wxT("Calibration"));
     auto* calBtnGrid = new wxGridSizer(2, 3, 4, 4);
     btnCalOpen_ = new wxButton(scroll, ID_CAL_OPEN, wxT("Open"), wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
@@ -455,6 +749,12 @@ wxScrolledWindow* MainFrame::createLeftControlPanel(wxWindow* parent) {
     scroll->FitInside();
 
     // Events
+    Bind(wxEVT_TOGGLEBUTTON, &MainFrame::onSelectChannelBtn, this, ID_BTN_CH1, ID_BTN_CH4);
+    Bind(wxEVT_CHECKBOX, &MainFrame::onAltSweepToggle, this, ID_CHK_ALT_SWEEP);
+    Bind(wxEVT_CHECKBOX, &MainFrame::onAltTargetToggle, this, ID_CHK_ALT_CH1, ID_CHK_ALT_CH4);
+    Bind(wxEVT_BUTTON, &MainFrame::onCopyChannelBtn, this, ID_BTN_COPY_CHAN);
+    Bind(wxEVT_BUTTON, &MainFrame::onResetChannelCmd, this, ID_BTN_RESET_CHAN);
+
     Bind(wxEVT_BUTTON, &MainFrame::onRefreshPorts, this, ID_BTN_REFRESH);
     Bind(wxEVT_BUTTON, &MainFrame::onConnectClick, this, ID_BTN_CONNECT);
     Bind(wxEVT_BUTTON, &MainFrame::onSingleSweep, this, ID_BTN_SINGLE);
@@ -472,6 +772,12 @@ wxScrolledWindow* MainFrame::createLeftControlPanel(wxWindow* parent) {
     txtStopMHz_->Bind(wxEVT_KILL_FOCUS, &MainFrame::onStartStopKillFocus, this);
     txtCenterMHz_->Bind(wxEVT_KILL_FOCUS, &MainFrame::onCenterSpanKillFocus, this);
     txtSpanMHz_->Bind(wxEVT_KILL_FOCUS, &MainFrame::onCenterSpanKillFocus, this);
+    txtStartMHz_->Bind(wxEVT_TEXT, &MainFrame::onSweepFieldTextChanged, this);
+    txtStopMHz_->Bind(wxEVT_TEXT, &MainFrame::onSweepFieldTextChanged, this);
+    txtPoints_->Bind(wxEVT_TEXT, &MainFrame::onSweepFieldTextChanged, this);
+    txtAvg_->Bind(wxEVT_TEXT, &MainFrame::onSweepFieldTextChanged, this);
+    ifbwChoice_->Bind(wxEVT_CHOICE, &MainFrame::onIfbwChoiceChanged, this);
+    sweepSpacingChoice_->Bind(wxEVT_CHOICE, &MainFrame::onSweepSpacingChanged, this);
     txtPortExtPs_->Bind(wxEVT_TEXT, &MainFrame::onCalParamChanged, this);
     txtZ0_->Bind(wxEVT_TEXT, &MainFrame::onCalParamChanged, this);
 
@@ -480,11 +786,15 @@ wxScrolledWindow* MainFrame::createLeftControlPanel(wxWindow* parent) {
 
 wxWindow* MainFrame::createVnaTab(wxWindow* parent) {
     auto* panel = new wxPanel(parent);
-    auto* vbox = new wxBoxSizer(wxVERTICAL);
+    vnaTabSizer_ = new wxBoxSizer(wxVERTICAL);
 
     auto* bar = new wxWrapSizer(wxHORIZONTAL);
     lblVnaFormat_ = new wxStaticText(panel, wxID_ANY, wxT("Format:"));
     vnaFormatChoice_ = new wxChoice(panel, ID_VNA_FORMAT);
+    lblChView_ = new wxStaticText(panel, wxID_ANY, wxT("Ch View:"));
+    chViewChoice_ = new wxChoice(panel, ID_VNA_CH_VIEW);
+    chkVnaLogX_ = new wxCheckBox(panel, ID_VNA_CHK_LOG_X, wxT("Log X"));
+    chkVnaLogX_->SetValue(false);
     chkShowS11_ = new wxCheckBox(panel, ID_VNA_CHK_S11, wxT("S11"));
     chkShowS11_->SetValue(true);
     chkShowS21_ = new wxCheckBox(panel, ID_VNA_CHK_S21, wxT("S21"));
@@ -496,7 +806,10 @@ wxWindow* MainFrame::createVnaTab(wxWindow* parent) {
     btnAutoScale_ = new wxButton(panel, ID_VNA_AUTOSCALE, wxT("Auto Scale"));
 
     bar->Add(lblVnaFormat_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
-    bar->Add(vnaFormatChoice_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
+    bar->Add(vnaFormatChoice_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+    bar->Add(lblChView_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
+    bar->Add(chViewChoice_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+    bar->Add(chkVnaLogX_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
     bar->Add(chkShowS11_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
     bar->Add(chkShowS21_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
     bar->Add(chkShowRef_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
@@ -508,7 +821,7 @@ wxWindow* MainFrame::createVnaTab(wxWindow* parent) {
         chkVnaAutoY_, lblVnaYMin_, txtVnaYMin_, lblVnaYMax_, txtVnaYMax_,
         FromDIP(wxSize(62, -1)));
     bar->Add(btnAutoScale_, 0, wxALIGN_CENTER_VERTICAL);
-    vbox->Add(bar, 0, wxEXPAND | wxALL, 6);
+    vnaTabSizer_->Add(bar, 0, wxEXPAND | wxALL, 6);
 
     vnaSplitter_ = new wxSplitterWindow(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_LIVE_UPDATE);
     vnaSplitter_->SetMinimumPaneSize(FromDIP(220));
@@ -517,31 +830,80 @@ wxWindow* MainFrame::createVnaTab(wxWindow* parent) {
     vnaPlot_ = new XYPlotPanel(vnaSplitter_);
     smithPlot_ = new SmithChartPanel(vnaSplitter_);
     vnaSplitter_->SplitVertically(vnaPlot_, smithPlot_, FromDIP(540));
-    vbox->Add(vnaSplitter_, 1, wxEXPAND);
+    vnaTabSizer_->Add(vnaSplitter_, 1, wxEXPAND);
 
-    panel->SetSizer(vbox);
+    // Multi-channel Split Grid container (hidden unless MultiChViewMode::SplitGrid is active)
+    vnaSplitGridPanel_ = new wxPanel(panel);
+    vnaSplitGridSizer_ = new wxGridSizer(2, 1, FromDIP(4), FromDIP(4));
+    for (int i = 0; i < kMaxChannels; ++i) {
+        splitChPlots_[i] = new XYPlotPanel(vnaSplitGridPanel_);
+        const int chIdx = i;
+        splitChPlots_[i]->setActivatedCallback([this, chIdx]() {
+            if (activeChannel_ != chIdx) {
+                switchActiveChannel(chIdx);
+            }
+        });
+        splitChPlots_[i]->setMarkerCallback([this, chIdx](int, double xMHz) {
+            channels_[chIdx].vnaMarkers.markers = splitChPlots_[chIdx]->markers();
+            channels_[chIdx].vnaMarkers.activeIdx = splitChPlots_[chIdx]->activeMarkerIndex();
+            if (chIdx == activeChannel_) {
+                vnaPlot_->setMarkersState(
+                    channels_[chIdx].vnaMarkers.markers,
+                    channels_[chIdx].vnaMarkers.activeIdx);
+                const auto& sw = channels_[chIdx].core.currentSweep;
+                if (!sw.empty()) {
+                    double targetHz = xMHz * 1e6;
+                    auto it = std::lower_bound(sw.freqHz.begin(), sw.freqHz.end(), targetHz);
+                    int idx = static_cast<int>(it - sw.freqHz.begin());
+                    if (idx >= static_cast<int>(sw.size())) idx = static_cast<int>(sw.size()) - 1;
+                    smithPlot_->setMarkerIndex(idx);
+                    channels_[chIdx].smithMarkerIdx = idx;
+                    updateLcrReadout(xMHz);
+                }
+            }
+        });
+        if (i < 2) {
+            vnaSplitGridSizer_->Add(splitChPlots_[i], 1, wxEXPAND);
+        } else {
+            splitChPlots_[i]->Hide();
+        }
+    }
+    vnaSplitGridPanel_->SetSizer(vnaSplitGridSizer_);
+    vnaSplitGridPanel_->Hide();
+    vnaTabSizer_->Add(vnaSplitGridPanel_, 1, wxEXPAND);
+
+    panel->SetSizer(vnaTabSizer_);
 
     Bind(wxEVT_CHOICE, &MainFrame::onVnaFormatChanged, this, ID_VNA_FORMAT);
-    Bind(wxEVT_CHECKBOX, &MainFrame::onVnaDisplayChanged, this, ID_VNA_CHK_S11, ID_VNA_CHK_UNGATED);
+    Bind(wxEVT_CHOICE, &MainFrame::onMultiChViewChanged, this, ID_VNA_CH_VIEW);
+    Bind(wxEVT_CHECKBOX, &MainFrame::onVnaDisplayChanged, this, ID_VNA_CHK_LOG_X, ID_VNA_CHK_UNGATED);
     Bind(wxEVT_CHECKBOX, &MainFrame::onVnaScaleChanged, this, ID_VNA_CHK_AUTO_Y);
     Bind(wxEVT_TEXT, &MainFrame::onVnaScaleChanged, this, ID_VNA_Y_MIN, ID_VNA_Y_MAX);
     Bind(wxEVT_BUTTON, &MainFrame::onAutoScaleVna, this, ID_VNA_AUTOSCALE);
 
     vnaPlot_->setMarkerCallback([this](int, double xMHz) {
-        if (!currentSweep_.empty()) {
+        activeCh().vnaMarkers.markers = vnaPlot_->markers();
+        activeCh().vnaMarkers.activeIdx = vnaPlot_->activeMarkerIndex();
+        const auto& sw = activeCore().currentSweep;
+        if (!sw.empty()) {
             double targetHz = xMHz * 1e6;
-            auto it = std::lower_bound(currentSweep_.freqHz.begin(), currentSweep_.freqHz.end(), targetHz);
-            int idx = static_cast<int>(it - currentSweep_.freqHz.begin());
-            if (idx >= static_cast<int>(currentSweep_.size())) idx = static_cast<int>(currentSweep_.size()) - 1;
+            auto it = std::lower_bound(sw.freqHz.begin(), sw.freqHz.end(), targetHz);
+            int idx = static_cast<int>(it - sw.freqHz.begin());
+            if (idx >= static_cast<int>(sw.size())) idx = static_cast<int>(sw.size()) - 1;
             smithPlot_->setMarkerIndex(idx);
+            activeCh().smithMarkerIdx = idx;
             updateLcrReadout(xMHz);
         }
     });
     smithPlot_->setMarkerCallback([this](int idx) {
-        if (idx >= 0 && idx < static_cast<int>(currentSweep_.size())) {
-            double xMHz = currentSweep_.freqHz[idx] / 1e6;
+        const auto& sw = activeCore().currentSweep;
+        if (idx >= 0 && idx < static_cast<int>(sw.size())) {
+            activeCh().smithMarkerIdx = idx;
+            double xMHz = sw.freqHz[idx] / 1e6;
             vnaPlot_->setMarkerX(0, xMHz);
             impPlot_->setMarkerX(0, xMHz);
+            activeCh().vnaMarkers.markers = vnaPlot_->markers();
+            activeCh().impMarkers.markers = impPlot_->markers();
             updateLcrReadout(xMHz);
         }
     });
@@ -553,20 +915,23 @@ wxWindow* MainFrame::createImpedanceTab(wxWindow* parent) {
     auto* panel = new wxPanel(parent);
     auto* vbox = new wxBoxSizer(wxVERTICAL);
 
-    auto* bar = new wxBoxSizer(wxHORIZONTAL);
+    auto* bar = new wxWrapSizer(wxHORIZONTAL);
     lblImpMethod_ = new wxStaticText(panel, wxID_ANY, wxT("Method:"));
     impMethodChoice_ = new wxChoice(panel, ID_IMP_METHOD);
     lblImpModel_ = new wxStaticText(panel, wxID_ANY, wxT("Model:"));
     impModelChoice_ = new wxChoice(panel, ID_IMP_MODEL);
     lblImpPlotMode_ = new wxStaticText(panel, wxID_ANY, wxT("Plot:"));
     impPlotModeChoice_ = new wxChoice(panel, ID_IMP_PLOT_MODE);
+    chkImpLogX_ = new wxCheckBox(panel, ID_IMP_CHK_LOG_X, wxT("Log X"));
+    chkImpLogX_->SetValue(true);
 
     bar->Add(lblImpMethod_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
-    bar->Add(impMethodChoice_, 0, wxRIGHT, 10);
+    bar->Add(impMethodChoice_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
     bar->Add(lblImpModel_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
-    bar->Add(impModelChoice_, 0, wxRIGHT, 10);
+    bar->Add(impModelChoice_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
     bar->Add(lblImpPlotMode_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
-    bar->Add(impPlotModeChoice_, 0);
+    bar->Add(impPlotModeChoice_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
+    bar->Add(chkImpLogX_, 0, wxALIGN_CENTER_VERTICAL);
     vbox->Add(bar, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 6);
 
     auto* scaleBar = new wxWrapSizer(wxHORIZONTAL);
@@ -617,11 +982,14 @@ wxWindow* MainFrame::createImpedanceTab(wxWindow* parent) {
     panel->SetSizer(vbox);
 
     Bind(wxEVT_CHOICE, &MainFrame::onImpedanceChanged, this, ID_IMP_METHOD, ID_IMP_PLOT_MODE);
+    Bind(wxEVT_CHECKBOX, &MainFrame::onImpedanceChanged, this, ID_IMP_CHK_LOG_X);
     Bind(wxEVT_CHECKBOX, &MainFrame::onImpScaleChanged, this, ID_IMP_CHK_AUTO_Y1);
     Bind(wxEVT_CHECKBOX, &MainFrame::onImpScaleChanged, this, ID_IMP_CHK_AUTO_Y2);
     Bind(wxEVT_TEXT, &MainFrame::onImpScaleChanged, this, ID_IMP_Y1_MIN, ID_IMP_Y1_MAX);
     Bind(wxEVT_TEXT, &MainFrame::onImpScaleChanged, this, ID_IMP_Y2_MIN, ID_IMP_Y2_MAX);
     impPlot_->setMarkerCallback([this](int, double xMHz) {
+        activeCh().impMarkers.markers = impPlot_->markers();
+        activeCh().impMarkers.activeIdx = impPlot_->activeMarkerIndex();
         updateLcrReadout(xMHz);
     });
 
@@ -718,16 +1086,20 @@ wxWindow* MainFrame::createTdrTab(wxWindow* parent) {
     Bind(wxEVT_TEXT, &MainFrame::onGateChanged, this, ID_GATE_START, ID_GATE_STOP);
     Bind(wxEVT_BUTTON, &MainFrame::onGateToPeak, this, ID_GATE_TO_PEAK);
 
+    tdrPlot_->setMarkerCallback([this](int, double) {
+        activeCh().tdrMarkers.markers = tdrPlot_->markers();
+        activeCh().tdrMarkers.activeIdx = tdrPlot_->activeMarkerIndex();
+    });
     tdrPlot_->setHighlightBandCallbacks(
         [this](double xStart, double xStop) {
-            gateCfg_.startValue = xStart;
-            gateCfg_.stopValue = xStop;
+            activeCore().gateCfg.startValue = xStart;
+            activeCore().gateCfg.stopValue = xStop;
             syncGateControlsFromConfig();
             recomputeAndRefreshViews(false);
         },
         [this](double xStart, double xStop) {
-            gateCfg_.startValue = xStart;
-            gateCfg_.stopValue = xStop;
+            activeCore().gateCfg.startValue = xStart;
+            activeCore().gateCfg.stopValue = xStop;
             syncGateControlsFromConfig();
             recomputeAndRefreshViews(true);
         });
@@ -752,18 +1124,36 @@ wxWindow* MainFrame::createTableTab(wxWindow* parent) {
 
 void MainFrame::applyLanguage(Lang lang) {
     I18n::setLang(lang);
-    SetTitle(tr(StrId::AppTitle));
+    SetTitle(wxString::Format(wxT("%s %s [Ch%d]"), tr(StrId::AppTitle), wxString::FromUTF8(kAppVersionDisplay), activeChannel_ + 1));
 
     auto* mb = GetMenuBar();
     if (mb) {
         mb->SetMenuLabel(0, tr(StrId::MenuFile));
         mb->SetMenuLabel(1, tr(StrId::MenuCal));
-        mb->SetMenuLabel(2, tr(StrId::MenuLanguage));
-        mb->SetMenuLabel(3, tr(StrId::MenuHelp));
+        mb->SetMenuLabel(2, tr(StrId::MenuChannel));
+        mb->SetMenuLabel(3, tr(StrId::MenuLanguage));
+        mb->SetMenuLabel(4, tr(StrId::MenuHelp));
 
         auto setMenuText = [mb](int id, StrId s) {
             if (auto* item = mb->FindItem(id)) item->SetItemLabel(tr(s));
         };
+        setMenuText(ID_STATE_SAVE, StrId::MenuSaveState);
+        setMenuText(ID_STATE_RECALL, StrId::MenuRecallState);
+        setMenuText(ID_STATE_SAVE_CAL_ONLY, StrId::MenuSaveCalStateOnly);
+        setMenuText(ID_STATE_RECALL_CAL_ONLY, StrId::MenuRecallCalStateOnly);
+        setMenuText(ID_STATE_SAVE_SETTINGS_ONLY, StrId::MenuSaveSettingsOnly);
+        setMenuText(ID_MENU_AUTO_RESTORE, StrId::MenuAutoRestoreSession);
+        setMenuText(ID_STATE_RESET_ALL, StrId::MenuResetAllSettings);
+        if (fileMenu_) {
+            for (wxMenuItem* item : fileMenu_->GetMenuItems()) {
+                if (item->GetSubMenu() == quickSlotsMenu_) {
+                    item->SetItemLabel(tr(StrId::MenuQuickSlots));
+                }
+            }
+        }
+        if (auto* ar = mb->FindItem(ID_MENU_AUTO_RESTORE)) ar->Check(autoRestoreSession_);
+        rebuildQuickSlotsMenu();
+
         setMenuText(ID_IMPORT_TOUCHSTONE, StrId::MenuImportTouchstone);
         setMenuText(ID_EXPORT_S1P, StrId::MenuExportS1P);
         setMenuText(ID_EXPORT_S2P, StrId::MenuExportS2P);
@@ -782,6 +1172,25 @@ void MainFrame::applyLanguage(Lang lang) {
         setMenuText(ID_CAL_KIT_TRL, StrId::MenuCalKitTrl);
         setMenuText(ID_CAL_SAVE, StrId::MenuCalSave);
         setMenuText(ID_CAL_LOAD_FILE, StrId::MenuCalLoadFile);
+        setMenuText(ID_CAL_SAVE_ALL_CH, StrId::MenuSaveCalStateOnly);
+        setMenuText(ID_CAL_LOAD_ALL_CH, StrId::MenuRecallCalStateOnly);
+
+        setMenuText(ID_MENU_CH1, StrId::MenuSelectCh1);
+        setMenuText(ID_MENU_CH2, StrId::MenuSelectCh2);
+        setMenuText(ID_MENU_CH3, StrId::MenuSelectCh3);
+        setMenuText(ID_MENU_CH4, StrId::MenuSelectCh4);
+        setMenuText(ID_MENU_ALT_SWEEP, StrId::MenuAltSweep);
+        setMenuText(ID_MENU_CHAN_RESET, StrId::MenuResetChannel);
+        if (chanMenu_) {
+            for (wxMenuItem* item : chanMenu_->GetMenuItems()) {
+                if (item->GetSubMenu() == chanAltTargetsMenu_) {
+                    item->SetItemLabel(tr(StrId::MenuAltTargets));
+                } else if (item->GetSubMenu() == chanCopySubMenu_) {
+                    item->SetItemLabel(tr(StrId::MenuCopyChannel));
+                }
+            }
+        }
+        rebuildChannelCopyMenu();
 
         setMenuText(ID_LANG_JA, StrId::MenuLangJa);
         setMenuText(ID_LANG_EN, StrId::MenuLangEn);
@@ -798,6 +1207,11 @@ void MainFrame::applyLanguage(Lang lang) {
     btnRefresh_->SetLabel(tr(StrId::BtnRefresh));
     btnConnect_->SetLabel(device_.isConnected() ? tr(StrId::BtnDisconnect) : tr(StrId::BtnConnect));
     lblConnStatus_->SetLabel(device_.isConnected() ? tr(StrId::StatusConnected) : tr(StrId::StatusDisconnected));
+
+    chanBox_->GetStaticBox()->SetLabel(tr(StrId::BoxChannel));
+    chkAltSweep_->SetLabel(tr(StrId::ChkAltSweep));
+    btnCopyChan_->SetLabel(tr(StrId::BtnCopyChannel));
+    btnResetChan_->SetLabel(tr(StrId::BtnResetChannel));
 
     sweepBox_->GetStaticBox()->SetLabel(tr(StrId::BoxSweep));
     lblStart_->SetLabel(tr(StrId::LblStartMHz));
@@ -817,6 +1231,11 @@ void MainFrame::applyLanguage(Lang lang) {
         wxT("100 Hz"),
         wxT("50 Hz")
     });
+    lblSweepSpacing_->SetLabel(tr(StrId::LblSweepSpacing));
+    setChoiceItemsKeepingSelection(sweepSpacingChoice_, {
+        tr(StrId::SpacingLinear),
+        tr(StrId::SpacingLog)
+    });
     btnSingle_->SetLabel(tr(StrId::BtnSingleSweep));
     btnCont_->SetLabel(tr(StrId::BtnContSweep));
     btnStop_->SetLabel(tr(StrId::BtnStopSweep));
@@ -831,6 +1250,7 @@ void MainFrame::applyLanguage(Lang lang) {
     lblPortExt_->SetLabel(tr(StrId::LblPortExtPs));
     lblZ0_->SetLabel(tr(StrId::LblZ0Ohm));
     updateCalibrationStatus();
+    updateChannelUiIndicators();
 
     notebook_->SetPageText(0, tr(StrId::TabVnaOverview));
     notebook_->SetPageText(1, tr(StrId::TabImpedance));
@@ -847,6 +1267,15 @@ void MainFrame::applyLanguage(Lang lang) {
         tr(StrId::FmtReturnLoss),
         tr(StrId::FmtGroupDelay)
     });
+    lblChView_->SetLabel(tr(StrId::LblChView));
+    setChoiceItemsKeepingSelection(chViewChoice_, {
+        tr(StrId::ChViewSingle),
+        tr(StrId::ChViewOverlayActive),
+        tr(StrId::ChViewOverlayFull),
+        tr(StrId::ChViewSplitGrid)
+    });
+    chViewChoice_->SetSelection(static_cast<int>(multiChViewMode_));
+    chkVnaLogX_->SetLabel(tr(StrId::ChkLogX));
     chkShowS11_->SetLabel(tr(StrId::ChkShowS11));
     chkShowS21_->SetLabel(tr(StrId::ChkShowS21));
     chkShowRef_->SetLabel(tr(StrId::ChkShowRef));
@@ -875,6 +1304,7 @@ void MainFrame::applyLanguage(Lang lang) {
         tr(StrId::ImpModeLsQ),
         tr(StrId::ImpModeCsD)
     });
+    chkImpLogX_->SetLabel(tr(StrId::ChkLogX));
     chkImpAutoY1_->SetLabel(tr(StrId::ChkAutoY1));
     lblImpY1Min_->SetLabel(tr(StrId::LblY1Min));
     lblImpY1Max_->SetLabel(tr(StrId::LblY1Max));
@@ -922,7 +1352,7 @@ void MainFrame::applyLanguage(Lang lang) {
         tr(StrId::GateShapeMax)
     });
     if (gateShapeChoice_->GetSelection() == wxNOT_FOUND || gateShapeChoice_->GetCount() == 4) {
-        gateShapeChoice_->SetSelection(static_cast<int>(gateCfg_.shape));
+        gateShapeChoice_->SetSelection(static_cast<int>(activeCore().gateCfg.shape));
     }
     lblGateTarget_->SetLabel(tr(StrId::LblGateTarget));
     setChoiceItemsKeepingSelection(gateTargetChoice_, {
@@ -957,7 +1387,7 @@ void MainFrame::applyLanguage(Lang lang) {
     SetStatusText(tr(StrId::HintMarkerUsage), 1);
 
     updateLeftPanelLayout();
-    if (vnaSplitter_ && vnaSplitter_->GetParent()) vnaSplitter_->GetParent()->Layout();
+    if (vnaTabSizer_ && vnaSplitter_ && vnaSplitter_->GetParent()) vnaSplitter_->GetParent()->Layout();
     if (impPlot_ && impPlot_->GetParent()) impPlot_->GetParent()->Layout();
     if (tdrPlot_ && tdrPlot_->GetParent()) tdrPlot_->GetParent()->Layout();
     if (manualDlg_) manualDlg_->syncWithAppLanguage(lang);
@@ -968,6 +1398,9 @@ void MainFrame::updateLeftPanelLayout() {
     if (!leftPanel_ || !leftPanel_->GetSizer()) return;
     if (portChoice_) {
         portChoice_->SetMinSize(FromDIP(wxSize(120, -1)));
+    }
+    if (lblChanSummary_) {
+        lblChanSummary_->SetMinSize(FromDIP(wxSize(120, -1)));
     }
     leftPanel_->SetMinSize(wxDefaultSize);
     leftPanel_->InvalidateBestSize();
@@ -984,6 +1417,326 @@ void MainFrame::updateLeftPanelLayout() {
     }
     Layout();
     leftPanel_->Layout();
+}
+
+void MainFrame::saveUiToChannel(int chIdx) {
+    if (chIdx < 0 || chIdx >= kMaxChannels) return;
+    if (chIdx == activeChannel_) {
+        flushFocusedCenterSpanFields();
+    }
+    GuiChannelState& st = channels_[chIdx];
+    VnaChannelCore& c = st.core;
+
+    double startMHz = 0.0, stopMHz = 0.0, z0 = 0.0, extPs = 0.0, vf = 0.0;
+    long pts = 0, avg = 0;
+    if (txtStartMHz_ && txtStartMHz_->GetValue().ToDouble(&startMHz) && startMHz > 0.0) {
+        c.startMHz = startMHz;
+    }
+    if (txtStopMHz_ && txtStopMHz_->GetValue().ToDouble(&stopMHz) && stopMHz > c.startMHz) {
+        c.stopMHz = stopMHz;
+    }
+    if (txtPoints_ && txtPoints_->GetValue().ToLong(&pts) && pts >= 2 && pts <= 4001) {
+        c.points = static_cast<int>(pts);
+    }
+    if (txtAvg_ && txtAvg_->GetValue().ToLong(&avg) && avg >= 1 && avg <= 100) {
+        c.averages = static_cast<int>(avg);
+    }
+    c.ifbwHz = selectedIfbwHz();
+    c.sweepSpacing = selectedSweepSpacing();
+    if (txtZ0_ && txtZ0_->GetValue().ToDouble(&z0) && z0 > 0.0) {
+        c.z0Ohm = z0;
+    }
+    if (txtPortExtPs_ && txtPortExtPs_->GetValue().ToDouble(&extPs)) {
+        c.calData.portExtensionPs = extPs;
+    }
+    if (chkApplyCal_) {
+        c.calData.enabled = chkApplyCal_->GetValue();
+    }
+    if (txtTdrVf_ && txtTdrVf_->GetValue().ToDouble(&vf)) {
+        c.gateCfg.velocityFactor = std::clamp(vf, 0.05, 1.0);
+    }
+
+    if (vnaFormatChoice_) st.vnaFormatIdx = std::clamp(vnaFormatChoice_->GetSelection(), 0, 6);
+    if (chkVnaLogX_) st.vnaLogX = chkVnaLogX_->GetValue();
+    if (chkShowS11_) st.showS11 = chkShowS11_->GetValue();
+    if (chkShowS21_) st.showS21 = chkShowS21_->GetValue();
+    if (chkShowRef_) st.showRef = chkShowRef_->GetValue();
+    if (chkShowUngated_) st.showUngated = chkShowUngated_->GetValue();
+    if (impMethodChoice_) c.impMethod = static_cast<ImpedanceMethod>(std::clamp(impMethodChoice_->GetSelection(), 0, 2));
+    if (impModelChoice_) st.impModelIdx = std::clamp(impModelChoice_->GetSelection(), 0, 1);
+    if (impPlotModeChoice_) st.impPlotModeIdx = std::clamp(impPlotModeChoice_->GetSelection(), 0, 3);
+    if (chkImpLogX_) st.impLogX = chkImpLogX_->GetValue();
+    if (tdrWinChoice_) st.tdrWinIdx = std::clamp(tdrWinChoice_->GetSelection(), 0, 2);
+    if (tdrModeChoice_) st.tdrModeIdx = std::clamp(tdrModeChoice_->GetSelection(), 0, 2);
+
+    if (multiChViewMode_ == MultiChViewMode::SplitGrid && splitChPlots_[chIdx]) {
+        st.vnaMarkers.markers = splitChPlots_[chIdx]->markers();
+        st.vnaMarkers.activeIdx = splitChPlots_[chIdx]->activeMarkerIndex();
+    } else if (vnaPlot_) {
+        st.vnaMarkers.markers = vnaPlot_->markers();
+        st.vnaMarkers.activeIdx = vnaPlot_->activeMarkerIndex();
+    }
+    if (impPlot_) {
+        st.impMarkers.markers = impPlot_->markers();
+        st.impMarkers.activeIdx = impPlot_->activeMarkerIndex();
+    }
+    if (tdrPlot_) {
+        st.tdrMarkers.markers = tdrPlot_->markers();
+        st.tdrMarkers.activeIdx = tdrPlot_->activeMarkerIndex();
+    }
+    if (smithPlot_) {
+        st.smithMarkerIdx = smithPlot_->markerIndex();
+    }
+}
+
+void MainFrame::loadChannelToUi(int chIdx) {
+    if (chIdx < 0 || chIdx >= kMaxChannels) return;
+    updatingChannelUi_ = true;
+    updatingFreqFields_ = true;
+
+    const GuiChannelState& st = channels_[chIdx];
+    const VnaChannelCore& c = st.core;
+
+    txtStartMHz_->SetValue(wxString::Format(wxT("%.6g"), c.startMHz));
+    txtStopMHz_->SetValue(wxString::Format(wxT("%.6g"), c.stopMHz));
+    txtCenterMHz_->SetValue(wxString::Format(wxT("%.6g"), 0.5 * (c.startMHz + c.stopMHz)));
+    txtSpanMHz_->SetValue(wxString::Format(wxT("%.6g"), std::max(0.0, c.stopMHz - c.startMHz)));
+    txtPoints_->SetValue(wxString::Format(wxT("%d"), c.points));
+    txtAvg_->SetValue(wxString::Format(wxT("%d"), c.averages));
+    if (ifbwChoice_ && ifbwChoice_->GetCount() > 0) {
+        ifbwChoice_->SetSelection(ifbwHzToChoiceIndex(c.ifbwHz));
+    }
+    if (sweepSpacingChoice_ && sweepSpacingChoice_->GetCount() >= 2) {
+        sweepSpacingChoice_->SetSelection(c.sweepSpacing == SweepSpacing::Log ? 1 : 0);
+    }
+
+    chkApplyCal_->SetValue(c.calData.enabled);
+    if (auto* mb = GetMenuBar()) {
+        if (auto* item = mb->FindItem(ID_CAL_APPLY)) item->Check(c.calData.enabled);
+        if (auto* chItem = mb->FindItem(ID_MENU_CH1 + chIdx)) chItem->Check(true);
+    }
+    txtPortExtPs_->SetValue(wxString::Format(wxT("%.6g"), c.calData.portExtensionPs));
+    txtZ0_->SetValue(wxString::Format(wxT("%.6g"), c.z0Ohm));
+    txtTdrVf_->SetValue(wxString::Format(wxT("%.3g"), c.gateCfg.velocityFactor));
+
+    if (vnaFormatChoice_ && vnaFormatChoice_->GetCount() > 0) {
+        vnaFormatChoice_->SetSelection(std::clamp(st.vnaFormatIdx, 0, 6));
+    }
+    if (chkVnaLogX_) chkVnaLogX_->SetValue(st.vnaLogX);
+    chkShowS11_->SetValue(st.showS11);
+    chkShowS21_->SetValue(st.showS21);
+    chkShowRef_->SetValue(st.showRef);
+    chkShowUngated_->SetValue(st.showUngated);
+
+    if (impMethodChoice_ && impMethodChoice_->GetCount() > 0) {
+        impMethodChoice_->SetSelection(std::clamp(static_cast<int>(c.impMethod), 0, 2));
+    }
+    if (impModelChoice_ && impModelChoice_->GetCount() > 0) {
+        impModelChoice_->SetSelection(std::clamp(st.impModelIdx, 0, 1));
+    }
+    if (impPlotModeChoice_ && impPlotModeChoice_->GetCount() > 0) {
+        impPlotModeChoice_->SetSelection(std::clamp(st.impPlotModeIdx, 0, 3));
+    }
+    if (chkImpLogX_) chkImpLogX_->SetValue(st.impLogX);
+    if (tdrWinChoice_ && tdrWinChoice_->GetCount() > 0) {
+        tdrWinChoice_->SetSelection(std::clamp(st.tdrWinIdx, 0, 2));
+    }
+    if (tdrModeChoice_ && tdrModeChoice_->GetCount() > 0) {
+        tdrModeChoice_->SetSelection(std::clamp(st.tdrModeIdx, 0, 2));
+    }
+
+    updatingFreqFields_ = false;
+    updatingChannelUi_ = false;
+
+    syncGateControlsFromConfig();
+    syncVnaScaleControls();
+    syncImpScaleControls();
+    syncTdrScaleControls();
+
+    if (vnaPlot_) vnaPlot_->setMarkersState(st.vnaMarkers.markers, st.vnaMarkers.activeIdx);
+    if (splitChPlots_[chIdx]) splitChPlots_[chIdx]->setMarkersState(st.vnaMarkers.markers, st.vnaMarkers.activeIdx);
+    if (impPlot_) impPlot_->setMarkersState(st.impMarkers.markers, st.impMarkers.activeIdx);
+    if (tdrPlot_) tdrPlot_->setMarkersState(st.tdrMarkers.markers, st.tdrMarkers.activeIdx);
+    if (smithPlot_ && st.smithMarkerIdx >= 0) smithPlot_->setMarkerIndex(st.smithMarkerIdx);
+
+    SetTitle(wxString::Format(wxT("%s %s [Ch%d]"), tr(StrId::AppTitle), wxString::FromUTF8(kAppVersionDisplay), chIdx + 1));
+    rebuildChannelCopyMenu();
+    updateCalButtonLabels();
+    updateCalibrationStatus();
+    updateChannelUiIndicators();
+    recomputeAndRefreshViews(true);
+}
+
+void MainFrame::switchActiveChannel(int newChIdx) {
+    if (newChIdx < 0 || newChIdx >= kMaxChannels) return;
+    if (workerRunning_.load() && !workerIsContinuous_.load()) {
+        // Disallow switching channel mid single-sweep / calibration standard capture
+        for (int i = 0; i < kMaxChannels; ++i) {
+            if (btnChan_[i]) btnChan_[i]->SetValue(i == activeChannel_);
+        }
+        return;
+    }
+    if (newChIdx == activeChannel_) {
+        if (btnChan_[activeChannel_]) btnChan_[activeChannel_]->SetValue(true);
+        return;
+    }
+    saveUiToChannel(activeChannel_);
+    activeChannel_ = newChIdx;
+    sharedActiveCh_.store(activeChannel_);
+    loadChannelToUi(activeChannel_);
+    syncSharedSweepConfig();
+}
+
+void MainFrame::copyChannelTo(int srcIdx, int dstIdx, bool includeCal) {
+    if (workerRunning_.load()) return;
+    if (srcIdx < 0 || srcIdx >= kMaxChannels || dstIdx < 0 || dstIdx >= kMaxChannels || srcIdx == dstIdx) {
+        return;
+    }
+    saveUiToChannel(activeChannel_);
+    channels_[dstIdx].copyFrom(channels_[srcIdx], includeCal);
+    if (splitChPlots_[dstIdx]) {
+        splitChPlots_[dstIdx]->clearMarkers();
+    }
+    syncSharedSweepConfig();
+    updateChannelUiIndicators();
+    if (multiChViewMode_ != MultiChViewMode::Single) {
+        updateVnaPlots();
+    }
+    SetStatusText(
+        wxString::Format(wxT("%s (Ch%d -> Ch%d)"), tr(StrId::MsgChannelCopied), srcIdx + 1, dstIdx + 1),
+        0);
+}
+
+void MainFrame::resetActiveChannel(bool askConfirm) {
+    if (workerRunning_.load()) return;
+    const auto& c = activeCore();
+    const bool hasAnyState = !c.currentSweep.empty() ||
+                             c.calData.hasOpen || c.calData.hasShort || c.calData.hasLoad ||
+                             c.calData.hasIso || c.calData.hasThru || c.calData.canApplyTrl() ||
+                             c.gateCfg.enabled;
+    if (askConfirm && hasAnyState) {
+        if (wxMessageBox(
+                tr(StrId::MsgConfirmResetCh),
+                wxString::Format(wxT("Ch%d"), activeChannel_ + 1),
+                wxYES_NO | wxICON_QUESTION,
+                this) != wxYES) {
+            return;
+        }
+    }
+    const bool keepSweepEn = activeCore().sweepEnabled;
+    activeCh().resetAll(201, keepSweepEn);
+    loadChannelToUi(activeChannel_);
+    syncSharedSweepConfig();
+    SetStatusText(wxString::Format(wxT("%s (Ch%d)"), tr(StrId::MsgChannelReset), activeChannel_ + 1), 0);
+}
+
+void MainFrame::updateChannelUiIndicators() {
+    for (int i = 0; i < kMaxChannels; ++i) {
+        const auto& c = channels_[i].core;
+        if (btnChan_[i]) {
+            wxString lbl = wxString::Format(wxT("Ch%d%s"), i + 1, c.hasEffectiveCalibration() ? wxT("*") : wxT(""));
+            if (btnChan_[i]->GetLabel() != lbl) {
+                btnChan_[i]->SetLabel(lbl);
+            }
+            btnChan_[i]->SetValue(i == activeChannel_);
+            wxFont f = btnChan_[i]->GetFont();
+            f.SetWeight(i == activeChannel_ ? wxFONTWEIGHT_BOLD : wxFONTWEIGHT_NORMAL);
+            btnChan_[i]->SetFont(f);
+
+            double dispStart = !c.currentSweep.empty() ? (c.currentSweep.freqHz.front() / 1e6) : c.startMHz;
+            double dispStop = !c.currentSweep.empty() ? (c.currentSweep.freqHz.back() / 1e6) : c.stopMHz;
+            int dispPts = !c.currentSweep.empty() ? static_cast<int>(c.currentSweep.size()) : c.points;
+            wxString tip = wxString::Format(
+                wxT("Ch%d: %.4g - %.4g MHz (%d pts%s)"),
+                i + 1,
+                dispStart,
+                dispStop,
+                dispPts,
+                c.sweepSpacing == SweepSpacing::Log ? wxT(", Log") : wxT(""));
+            if (c.currentSweep.empty()) {
+                tip += wxT(" [") + tr(StrId::ChanNoData) + wxT("]");
+            }
+            if (c.hasEffectiveCalibration()) {
+                tip += wxT(" [Cal ON]");
+            }
+            if (c.gateCfg.enabled) {
+                tip += wxT(" [Gate ON]");
+            }
+            btnChan_[i]->SetToolTip(tip);
+        }
+        if (chkChanSweep_[i]) {
+            chkChanSweep_[i]->SetValue(c.sweepEnabled);
+            chkChanSweep_[i]->Enable(altSweepEnabled_);
+        }
+        if (auto* mb = GetMenuBar()) {
+            if (auto* tItem = mb->FindItem(ID_MENU_ALT_TGT_1 + i)) {
+                tItem->Check(c.sweepEnabled);
+            }
+        }
+    }
+
+    if (chkAltSweep_) chkAltSweep_->SetValue(altSweepEnabled_);
+    if (auto* mb = GetMenuBar()) {
+        if (auto* altItem = mb->FindItem(ID_MENU_ALT_SWEEP)) altItem->Check(altSweepEnabled_);
+    }
+
+    if (lblChanSummary_) {
+        const auto& c = activeCore();
+        double sMHz = !c.currentSweep.empty() ? (c.currentSweep.freqHz.front() / 1e6) : c.startMHz;
+        double eMHz = !c.currentSweep.empty() ? (c.currentSweep.freqHz.back() / 1e6) : c.stopMHz;
+        int pts = !c.currentSweep.empty() ? static_cast<int>(c.currentSweep.size()) : c.points;
+
+        wxString stateTag;
+        if (c.calData.enabled && c.calData.canApplyTrl()) {
+            stateTag = wxT("TRL");
+        } else if (c.calData.enabled && c.calData.canApply1Port() && c.calData.canApply2Port()) {
+            stateTag = wxT("2P SOLT");
+        } else if (c.calData.enabled && c.calData.canApply1Port()) {
+            stateTag = wxT("1P SOL");
+        } else if (c.currentSweep.empty()) {
+            stateTag = tr(StrId::ChanNoData);
+        } else {
+            stateTag = wxT("Raw");
+        }
+        if (c.gateCfg.enabled) {
+            stateTag += wxT("+Gate");
+        }
+        lblChanSummary_->SetLabel(
+            wxString::Format(wxT("Ch%d: %.4g-%.4g MHz (%dpt%s) | %s"),
+                             activeChannel_ + 1,
+                             sMHz,
+                             eMHz,
+                             pts,
+                             c.sweepSpacing == SweepSpacing::Log ? wxT(" Log") : wxT(""),
+                             stateTag));
+    }
+}
+
+void MainFrame::syncSharedSweepConfig() {
+    std::lock_guard<std::mutex> lk(sweepCfgMutex_);
+    for (int i = 0; i < kMaxChannels; ++i) {
+        const auto& c = channels_[i].core;
+        ChannelSweepJob job;
+        job.chIdx = i;
+        job.startHz = std::max(1.0, c.startMHz * 1e6);
+        job.stopHz = std::max(job.startHz + 1.0, c.stopMHz * 1e6);
+        job.points = std::clamp(c.points, 2, 4001);
+        job.averages = std::clamp(c.averages, 1, 100);
+        job.ifbwHz = std::max(0, c.ifbwHz);
+        job.spacing = c.sweepSpacing;
+        sharedJobs_[i] = job;
+        sharedAltMask_[i] = c.sweepEnabled;
+    }
+    sharedAltEnabled_.store(altSweepEnabled_);
+    sharedActiveCh_.store(activeChannel_);
+}
+
+void MainFrame::recomputeChannelData(int chIdx) {
+    if (chIdx < 0 || chIdx >= kMaxChannels) return;
+    auto& st = channels_[chIdx];
+    auto& c = st.core;
+    c.recompute();
+    st.currentImp = computeImpedanceSweep(c.currentSweep, c.impMethod, c.z0Ohm);
 }
 
 void MainFrame::refreshPorts() {
@@ -1021,6 +1774,7 @@ void MainFrame::refreshPorts() {
 }
 
 bool MainFrame::parseSweepParams(double& startHz, double& stopHz, int& points, int& avg, double& z0) {
+    flushFocusedCenterSpanFields();
     double startMHz = 1.0, stopMHz = 150.0;
     long ptsL = 201, avgL = 1;
     double z0Val = 50.0;
@@ -1052,6 +1806,39 @@ int MainFrame::selectedIfbwHz() const {
     return kIfbwTable[sel];
 }
 
+int MainFrame::ifbwHzToChoiceIndex(int ifbwHz) const {
+    if (ifbwHz <= 0) return 0;
+    static const int kIfbwTable[] = {0, 4000, 2000, 1000, 400, 200, 100, 50};
+    int bestIdx = 1;
+    int bestDiff = std::abs(kIfbwTable[1] - ifbwHz);
+    for (int i = 2; i < 8; ++i) {
+        int d = std::abs(kIfbwTable[i] - ifbwHz);
+        if (d < bestDiff) {
+            bestDiff = d;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
+void MainFrame::flushFocusedCenterSpanFields() {
+    if (updatingFreqFields_) return;
+    wxWindow* focused = wxWindow::FindFocus();
+    if (focused != txtCenterMHz_ && focused != txtSpanMHz_) return;
+    double centerMHz = 0.0, spanMHz = 0.0;
+    if (txtCenterMHz_ && txtSpanMHz_ &&
+        txtCenterMHz_->GetValue().ToDouble(&centerMHz) &&
+        txtSpanMHz_->GetValue().ToDouble(&spanMHz) &&
+        spanMHz > 0.0) {
+        double startMHz = std::max(0.05, centerMHz - 0.5 * spanMHz);
+        double stopMHz = centerMHz + 0.5 * spanMHz;
+        updatingFreqFields_ = true;
+        txtStartMHz_->SetValue(wxString::Format(wxT("%.6g"), startMHz));
+        txtStopMHz_->SetValue(wxString::Format(wxT("%.6g"), stopMHz));
+        updatingFreqFields_ = false;
+    }
+}
+
 void MainFrame::syncCenterSpanFromStartStop() {
     if (updatingFreqFields_) return;
     double startMHz = 0.0, stopMHz = 0.0;
@@ -1060,6 +1847,9 @@ void MainFrame::syncCenterSpanFromStartStop() {
         txtCenterMHz_->SetValue(wxString::Format(wxT("%.6g"), 0.5 * (startMHz + stopMHz)));
         txtSpanMHz_->SetValue(wxString::Format(wxT("%.6g"), stopMHz - startMHz));
         updatingFreqFields_ = false;
+        saveUiToChannel(activeChannel_);
+        syncSharedSweepConfig();
+        updateChannelUiIndicators();
     }
 }
 
@@ -1073,7 +1863,43 @@ void MainFrame::syncStartStopFromCenterSpan() {
         txtStartMHz_->SetValue(wxString::Format(wxT("%.6g"), startMHz));
         txtStopMHz_->SetValue(wxString::Format(wxT("%.6g"), stopMHz));
         updatingFreqFields_ = false;
+        saveUiToChannel(activeChannel_);
+        syncSharedSweepConfig();
+        updateChannelUiIndicators();
     }
+}
+
+void MainFrame::onSweepFieldTextChanged(wxCommandEvent& evt) {
+    if (!updatingChannelUi_ && !updatingFreqFields_) {
+        saveUiToChannel(activeChannel_);
+        syncSharedSweepConfig();
+        updateChannelUiIndicators();
+    }
+    evt.Skip();
+}
+
+void MainFrame::onIfbwChoiceChanged(wxCommandEvent& evt) {
+    if (!updatingChannelUi_) {
+        activeCore().ifbwHz = selectedIfbwHz();
+        syncSharedSweepConfig();
+    }
+    evt.Skip();
+}
+
+SweepSpacing MainFrame::selectedSweepSpacing() const {
+    if (sweepSpacingChoice_ && sweepSpacingChoice_->GetSelection() == 1) {
+        return SweepSpacing::Log;
+    }
+    return SweepSpacing::Linear;
+}
+
+void MainFrame::onSweepSpacingChanged(wxCommandEvent& evt) {
+    if (!updatingChannelUi_) {
+        activeCore().sweepSpacing = selectedSweepSpacing();
+        syncSharedSweepConfig();
+        updateChannelUiIndicators();
+    }
+    evt.Skip();
 }
 
 void MainFrame::startWorker(WorkerTask task) {
@@ -1091,49 +1917,140 @@ void MainFrame::startWorker(WorkerTask task) {
                      tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
         return;
     }
-    const int ifbwHz = selectedIfbwHz();
-    z0_ = z0;
+    saveUiToChannel(activeChannel_);
+    activeCore().z0Ohm = z0;
+    syncSharedSweepConfig();
 
     if (worker_.joinable()) {
         worker_.join();
     }
+    const bool continuous = (task == WorkerTask::ContinuousSweep);
+    const int fixedCh = activeChannel_;
+    const ChannelSweepJob singleJob{fixedCh, startHz, stopHz, points, avg, selectedIfbwHz(), selectedSweepSpacing()};
     const uint64_t gen = workerGen_.fetch_add(1) + 1;
     stopRequested_.store(false);
+    workerIsContinuous_.store(continuous);
     workerRunning_.store(true);
+
     btnSingle_->Enable(false);
     btnCont_->Enable(false);
     btnStop_->Enable(true);
-    SetStatusText(tr(StrId::MsgSweeping), 0);
+    btnCopyChan_->Enable(false);
+    btnResetChan_->Enable(false);
+    if (auto* mb = GetMenuBar()) {
+        if (auto* rstItem = mb->FindItem(ID_MENU_CHAN_RESET)) rstItem->Enable(false);
+        if (auto* it = mb->FindItem(ID_STATE_RECALL)) it->Enable(false);
+        if (auto* it = mb->FindItem(ID_STATE_RECALL_CAL_ONLY)) it->Enable(false);
+        if (auto* it = mb->FindItem(ID_CAL_LOAD_ALL_CH)) it->Enable(false);
+        if (auto* it = mb->FindItem(ID_STATE_RESET_ALL)) it->Enable(false);
+        for (int i = 0; i < kQuickStateSlots; ++i) {
+            if (auto* qr = mb->FindItem(ID_QUICK_RECALL_1 + i)) qr->Enable(false);
+        }
+        for (int i = 0; i < kMaxChannels; ++i) {
+            if (auto* c1 = mb->FindItem(ID_CHAN_COPY_WITH_CAL_1 + i)) c1->Enable(false);
+            if (auto* c2 = mb->FindItem(ID_CHAN_COPY_NO_CAL_1 + i)) c2->Enable(false);
+            if (!continuous) {
+                if (auto* mCh = mb->FindItem(ID_MENU_CH1 + i)) mCh->Enable(false);
+            }
+        }
+    }
+    if (!continuous) {
+        for (auto* b : btnChan_) {
+            if (b) b->Enable(false);
+        }
+    }
+    SetStatusText(wxString::Format(wxT("[Ch%d] %s"), fixedCh + 1, tr(StrId::MsgSweeping)), 0);
 
-    worker_ = std::thread([this, task, startHz, stopHz, points, avg, ifbwHz, gen]() {
-        const bool continuous = (task == WorkerTask::ContinuousSweep);
-        std::string ifbwErr;
-        if (!device_.setIfbwHz(ifbwHz, ifbwErr)) {
-            CallAfter([this, ifbwErr, gen]() {
-                if (workerGen_.load() != gen) return;
-                SetStatusText(wxString::FromUTF8(ifbwErr.c_str()), 0);
-                wxMessageBox(wxString::FromUTF8(ifbwErr.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
-            });
-            workerRunning_.store(false);
+    worker_ = std::thread([this, task, continuous, singleJob, gen]() {
+        int rrCursor = singleJob.chIdx;
+        int lastAppliedIfbw = -1;
+
+        auto restoreButtonsOnUi = [this, gen]() {
             CallAfter([this, gen]() {
                 if (workerGen_.load() != gen) return;
                 btnSingle_->Enable(true);
                 btnCont_->Enable(true);
                 btnStop_->Enable(false);
+                btnCopyChan_->Enable(true);
+                btnResetChan_->Enable(true);
+                for (auto* b : btnChan_) {
+                    if (b) b->Enable(true);
+                }
+                if (auto* mb = GetMenuBar()) {
+                    if (auto* rstItem = mb->FindItem(ID_MENU_CHAN_RESET)) rstItem->Enable(true);
+                    if (auto* it = mb->FindItem(ID_STATE_RECALL)) it->Enable(true);
+                    if (auto* it = mb->FindItem(ID_STATE_RECALL_CAL_ONLY)) it->Enable(true);
+                    if (auto* it = mb->FindItem(ID_CAL_LOAD_ALL_CH)) it->Enable(true);
+                    if (auto* it = mb->FindItem(ID_STATE_RESET_ALL)) it->Enable(true);
+                    for (int i = 0; i < kMaxChannels; ++i) {
+                        if (auto* mCh = mb->FindItem(ID_MENU_CH1 + i)) mCh->Enable(true);
+                    }
+                }
+                rebuildChannelCopyMenu();
+                rebuildQuickSlotsMenu();
+                if (stopRequested_.load()) {
+                    SetStatusText(tr(StrId::MsgSweepStopped), 0);
+                }
             });
-            return;
-        }
+        };
+
+        bool firstIter = true;
         do {
+            ChannelSweepJob job = singleJob;
+            bool isAltIter = false;
+            if (continuous) {
+                std::lock_guard<std::mutex> lk(sweepCfgMutex_);
+                const bool altOn = sharedAltEnabled_.load();
+                const int curAct = std::clamp(sharedActiveCh_.load(), 0, kMaxChannels - 1);
+                if (!altOn) {
+                    job = sharedJobs_[curAct];
+                    rrCursor = curAct;
+                } else {
+                    isAltIter = true;
+                    int chosen = -1;
+                    int startSearch = firstIter ? curAct : ((rrCursor + 1) % kMaxChannels);
+                    for (int step = 0; step < kMaxChannels; ++step) {
+                        int cand = (startSearch + step) % kMaxChannels;
+                        if (sharedAltMask_[cand]) {
+                            chosen = cand;
+                            break;
+                        }
+                    }
+                    if (chosen < 0) chosen = curAct;
+                    job = sharedJobs_[chosen];
+                    rrCursor = chosen;
+                }
+            }
+            firstIter = false;
+
+            if (job.ifbwHz != lastAppliedIfbw) {
+                std::string ifbwErr;
+                if (!device_.setIfbwHz(job.ifbwHz, ifbwErr)) {
+                    CallAfter([this, ifbwErr, gen]() {
+                        if (workerGen_.load() != gen) return;
+                        SetStatusText(wxString::FromUTF8(ifbwErr.c_str()), 0);
+                        wxMessageBox(wxString::FromUTF8(ifbwErr.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
+                    });
+                    break;
+                }
+                lastAppliedIfbw = job.ifbwHz;
+            }
+
+            const int sweepCh = job.chIdx;
             SweepData raw;
             std::string err;
             bool ok = device_.sweep(
-                startHz, stopHz, points, avg, raw, err, &stopRequested_,
-                [this, gen](int done, int total) {
-                    CallAfter([this, done, total, gen]() {
+                job.startHz, job.stopHz, job.points, job.averages, raw, err, &stopRequested_,
+                [this, gen, sweepCh, isAltIter](int done, int total) {
+                    CallAfter([this, done, total, gen, sweepCh, isAltIter]() {
                         if (workerGen_.load() != gen) return;
-                        SetStatusText(wxString::Format(wxT("%s (%d/%d)"), tr(StrId::MsgSweeping), done, total), 0);
+                        wxString prefix = isAltIter
+                            ? wxString::Format(wxT("[Ch%d/Alt]"), sweepCh + 1)
+                            : wxString::Format(wxT("[Ch%d]"), sweepCh + 1);
+                        SetStatusText(wxString::Format(wxT("%s %s (%d/%d)"), prefix, tr(StrId::MsgSweeping), done, total), 0);
                     });
-                });
+                },
+                job.spacing);
             if (!ok) {
                 if (!stopRequested_.load()) {
                     CallAfter([this, err, gen]() {
@@ -1144,9 +2061,9 @@ void MainFrame::startWorker(WorkerTask task) {
                 }
                 break;
             }
-            CallAfter([this, raw = std::move(raw), task, gen]() {
+            CallAfter([this, sweepCh, raw = std::move(raw), task, gen]() {
                 if (workerGen_.load() != gen) return;
-                onSweepCompleted(raw, task);
+                onSweepCompleted(sweepCh, raw, task);
             });
             if (continuous) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -1157,15 +2074,8 @@ void MainFrame::startWorker(WorkerTask task) {
             device_.exitUsbDataMode();
         }
         workerRunning_.store(false);
-        CallAfter([this, gen]() {
-            if (workerGen_.load() != gen) return;
-            btnSingle_->Enable(true);
-            btnCont_->Enable(true);
-            btnStop_->Enable(false);
-            if (stopRequested_.load()) {
-                SetStatusText(tr(StrId::MsgSweepStopped), 0);
-            }
-        });
+        workerIsContinuous_.store(false);
+        restoreButtonsOnUi();
     });
 }
 
@@ -1176,70 +2086,109 @@ void MainFrame::stopWorker() {
         worker_.join();
     }
     workerRunning_.store(false);
+    workerIsContinuous_.store(false);
     if (btnSingle_) btnSingle_->Enable(true);
     if (btnCont_) btnCont_->Enable(true);
     if (btnStop_) btnStop_->Enable(false);
+    if (btnCopyChan_) btnCopyChan_->Enable(true);
+    if (btnResetChan_) btnResetChan_->Enable(true);
+    for (auto* b : btnChan_) {
+        if (b) b->Enable(true);
+    }
+    if (auto* mb = GetMenuBar()) {
+        if (auto* rstItem = mb->FindItem(ID_MENU_CHAN_RESET)) rstItem->Enable(true);
+        if (auto* it = mb->FindItem(ID_STATE_RECALL)) it->Enable(true);
+        if (auto* it = mb->FindItem(ID_STATE_RECALL_CAL_ONLY)) it->Enable(true);
+        if (auto* it = mb->FindItem(ID_CAL_LOAD_ALL_CH)) it->Enable(true);
+        if (auto* it = mb->FindItem(ID_STATE_RESET_ALL)) it->Enable(true);
+        for (int i = 0; i < kMaxChannels; ++i) {
+            if (auto* mCh = mb->FindItem(ID_MENU_CH1 + i)) mCh->Enable(true);
+        }
+    }
+    rebuildChannelCopyMenu();
+    rebuildQuickSlotsMenu();
 }
 
-void MainFrame::onSweepCompleted(const SweepData& rawSweep, WorkerTask task) {
-    currentSweep_ = rawSweep;
+void MainFrame::onSweepCompleted(int chIdx, const SweepData& rawSweep, WorkerTask task) {
+    if (chIdx < 0 || chIdx >= kMaxChannels) return;
+    auto& dst = channels_[chIdx];
+    dst.core.currentSweep = rawSweep;
+
     switch (task) {
         case WorkerTask::CaptureOpen:
-            calData_.setStandard('O', rawSweep);
-            SetStatusText(tr(StrId::MsgCalCaptured) + wxT(" (Open)"), 0);
+            dst.core.calData.setStandard('O', rawSweep);
+            SetStatusText(wxString::Format(wxT("[Ch%d] %s (Open)"), chIdx + 1, tr(StrId::MsgCalCaptured)), 0);
             break;
         case WorkerTask::CaptureShort:
-            calData_.setStandard('S', rawSweep);
-            SetStatusText(tr(StrId::MsgCalCaptured) + wxT(" (Short)"), 0);
+            dst.core.calData.setStandard('S', rawSweep);
+            SetStatusText(wxString::Format(wxT("[Ch%d] %s (Short)"), chIdx + 1, tr(StrId::MsgCalCaptured)), 0);
             break;
         case WorkerTask::CaptureLoad:
-            calData_.setStandard('L', rawSweep);
-            SetStatusText(tr(StrId::MsgCalCaptured) + wxT(" (Load)"), 0);
+            dst.core.calData.setStandard('L', rawSweep);
+            SetStatusText(wxString::Format(wxT("[Ch%d] %s (Load)"), chIdx + 1, tr(StrId::MsgCalCaptured)), 0);
             break;
         case WorkerTask::CaptureIso:
-            calData_.setStandard('I', rawSweep);
-            SetStatusText(tr(StrId::MsgCalCaptured) + wxT(" (Isolation)"), 0);
+            dst.core.calData.setStandard('I', rawSweep);
+            SetStatusText(wxString::Format(wxT("[Ch%d] %s (Isolation)"), chIdx + 1, tr(StrId::MsgCalCaptured)), 0);
             break;
         case WorkerTask::CaptureThru:
-            calData_.setStandard('T', rawSweep);
-            SetStatusText(tr(StrId::MsgCalCaptured) + wxT(" (Thru)"), 0);
+            dst.core.calData.setStandard('T', rawSweep);
+            SetStatusText(wxString::Format(wxT("[Ch%d] %s (Thru)"), chIdx + 1, tr(StrId::MsgCalCaptured)), 0);
             break;
         default:
-            SetStatusText(wxString::Format(wxT("%s (%zu pts)"), tr(StrId::MsgSweepDone), currentSweep_.size()), 0);
+            SetStatusText(
+                wxString::Format(wxT("[Ch%d] %s (%zu pts)"), chIdx + 1, tr(StrId::MsgSweepDone), dst.core.currentSweep.size()),
+                0);
             break;
     }
-    updateCalButtonLabels();
-    updateCalibrationStatus();
-    recomputeAndRefreshViews();
+
+    if (chIdx == activeChannel_) {
+        updateCalButtonLabels();
+        updateCalibrationStatus();
+        updateChannelUiIndicators();
+        recomputeAndRefreshViews(true);
+    } else {
+        recomputeChannelData(chIdx);
+        updateChannelUiIndicators();
+        if (multiChViewMode_ != MultiChViewMode::Single) {
+            updateVnaPlots();
+        }
+    }
 }
 
 void MainFrame::recomputeAndRefreshViews(bool refreshTable) {
-    if (!currentSweep_.empty()) {
+    auto& c = activeCore();
+    if (!c.currentSweep.empty()) {
         double extPs = 0.0;
         if (txtPortExtPs_->GetValue().ToDouble(&extPs)) {
-            calData_.portExtensionPs = extPs;
+            c.calData.portExtensionPs = extPs;
         }
         double z0Val = 50.0;
         if (txtZ0_->GetValue().ToDouble(&z0Val) && z0Val > 0.0) {
-            z0_ = z0Val;
+            c.z0Ohm = z0Val;
         }
-        calData_.enabled = chkApplyCal_->GetValue();
-        calData_.apply(currentSweep_, z0_);
+        c.calData.enabled = chkApplyCal_->GetValue();
+        c.calData.apply(c.currentSweep, c.z0Ohm);
 
         double vf = 0.66;
         if (txtTdrVf_->GetValue().ToDouble(&vf)) {
-            gateCfg_.velocityFactor = std::clamp(vf, 0.05, 1.0);
+            c.gateCfg.velocityFactor = std::clamp(vf, 0.05, 1.0);
         }
-        applyTimeDomainGate(currentSweep_, gateCfg_);
+        applyTimeDomainGate(c.currentSweep, c.gateCfg);
     }
 
-    if (gateCfg_.enabled) {
-        SetStatusText(tr(StrId::StatusGatedPrefix) + wxT(" ") +
-                      wxString::FromUTF8(describeTimeGate(gateCfg_).c_str()), 1);
+    if (c.gateCfg.enabled) {
+        SetStatusText(
+            wxString::Format(wxT("[Ch%d] %s %s"),
+                             activeChannel_ + 1,
+                             tr(StrId::StatusGatedPrefix),
+                             wxString::FromUTF8(describeTimeGate(c.gateCfg).c_str())),
+            1);
     } else {
         SetStatusText(tr(StrId::HintMarkerUsage), 1);
     }
 
+    updateChannelUiIndicators();
     updateVnaPlots();
     updateImpedanceViews();
     updateTdrView();
@@ -1248,75 +2197,278 @@ void MainFrame::recomputeAndRefreshViews(bool refreshTable) {
     }
 }
 
+std::vector<int> MainFrame::collectSplitGridChannels() const {
+    std::vector<int> vis;
+    for (int i = 0; i < kMaxChannels; ++i) {
+        const auto& c = channels_[i].core;
+        if (i == activeChannel_ || !c.currentSweep.empty() || (altSweepEnabled_ && c.sweepEnabled)) {
+            vis.push_back(i);
+        }
+    }
+    if (vis.size() < 2) {
+        int pairCh = (activeChannel_ == 0) ? 1 : 0;
+        vis.push_back(pairCh);
+        std::sort(vis.begin(), vis.end());
+    }
+    return vis;
+}
+
+void MainFrame::updateSplitGridPlots(VnaFormat fmt) {
+    const int fmtIdx = std::clamp(static_cast<int>(fmt), 0, 6);
+    const std::vector<int> vis = collectSplitGridChannels();
+    const int rows = 2;
+    const int cols = (vis.size() <= 2) ? 1 : 2;
+
+    vnaSplitGridPanel_->Freeze();
+    vnaSplitGridSizer_->Clear(false);
+    vnaSplitGridSizer_->SetRows(rows);
+    vnaSplitGridSizer_->SetCols(cols);
+
+    for (int i = 0; i < kMaxChannels; ++i) {
+        const bool shown = std::find(vis.begin(), vis.end(), i) != vis.end();
+        splitChPlots_[i]->Show(shown);
+        if (!shown) continue;
+
+        auto& st = channels_[i];
+        const auto& c = st.core;
+        PlotConfig cfg;
+        double sMHz = !c.currentSweep.empty() ? (c.currentSweep.freqHz.front() / 1e6) : c.startMHz;
+        double eMHz = !c.currentSweep.empty() ? (c.currentSweep.freqHz.back() / 1e6) : c.stopMHz;
+        cfg.title = wxString::Format(
+            wxT("[Ch%d%s] %.4g - %.4g MHz"),
+            i + 1,
+            c.hasEffectiveCalibration() ? wxT("*") : wxT(""),
+            sMHz,
+            eMHz);
+        cfg.xLabel = tr(StrId::ColFreqMHz);
+        cfg.y1Label = vnaFormatChoice_->GetString(fmtIdx);
+        cfg.logX = st.vnaLogX;
+        cfg.y1PreferFixed = (fmt == VnaFormat::LogMag);
+        cfg.activeBorder = (i == activeChannel_);
+        cfg.activeBorderColor = overlayS11Color(i);
+        const ManualYRange& yr = st.vnaYRanges[fmtIdx];
+        cfg.autoY1 = yr.autoScale;
+        cfg.y1Min = yr.minVal;
+        cfg.y1Max = yr.maxVal;
+
+        std::vector<PlotSeries> series;
+        if (!c.currentSweep.empty()) {
+            std::vector<double> xMHz(c.currentSweep.size());
+            for (size_t k = 0; k < c.currentSweep.size(); ++k) {
+                xMHz[k] = c.currentSweep.freqHz[k] / 1e6;
+            }
+            if (st.showS11) {
+                PlotSeries s11;
+                s11.name = wxString::Format(wxT("Ch%d S11"), i + 1);
+                s11.x = xMHz;
+                s11.y = computeVnaTrace(c.currentSweep.freqHz, c.currentSweep.s11, fmt);
+                s11.color = (i == activeChannel_) ? wxColour(0, 114, 189) : overlayS11Color(i);
+                series.push_back(std::move(s11));
+            }
+            if (st.showS21) {
+                PlotSeries s21;
+                s21.name = wxString::Format(wxT("Ch%d S21"), i + 1);
+                s21.x = xMHz;
+                s21.y = computeVnaTrace(c.currentSweep.freqHz, c.currentSweep.s21, fmt);
+                s21.color = (i == activeChannel_) ? wxColour(217, 83, 25) : overlayS21Color(i);
+                series.push_back(std::move(s21));
+            }
+            if (c.gateCfg.enabled && st.showUngated) {
+                const auto& ug11 = (c.currentSweep.s11Cal.size() == c.currentSweep.size())
+                                       ? c.currentSweep.s11Cal
+                                       : c.currentSweep.s11;
+                const auto& ug21 = (c.currentSweep.s21Cal.size() == c.currentSweep.size())
+                                       ? c.currentSweep.s21Cal
+                                       : c.currentSweep.s21;
+                if (st.showS11 &&
+                    (c.gateCfg.target == GateTarget::S11 || c.gateCfg.target == GateTarget::Both)) {
+                    PlotSeries u11;
+                    u11.name = tr(StrId::TraceUngated) + wxT(" S11");
+                    u11.x = xMHz;
+                    u11.y = computeVnaTrace(c.currentSweep.freqHz, ug11, fmt);
+                    u11.color = wxColour(135, 160, 185);
+                    u11.dashed = true;
+                    u11.lineWidth = 1;
+                    series.push_back(std::move(u11));
+                }
+                if (st.showS21 &&
+                    (c.gateCfg.target == GateTarget::S21 || c.gateCfg.target == GateTarget::Both)) {
+                    PlotSeries u21;
+                    u21.name = tr(StrId::TraceUngated) + wxT(" S21");
+                    u21.x = xMHz;
+                    u21.y = computeVnaTrace(c.currentSweep.freqHz, ug21, fmt);
+                    u21.color = wxColour(210, 155, 130);
+                    u21.dashed = true;
+                    u21.lineWidth = 1;
+                    series.push_back(std::move(u21));
+                }
+            }
+            if (c.hasRef && st.showRef && !c.refSweep.empty()) {
+                std::vector<double> rxMHz(c.refSweep.size());
+                for (size_t k = 0; k < c.refSweep.size(); ++k) {
+                    rxMHz[k] = c.refSweep.freqHz[k] / 1e6;
+                }
+                if (st.showS11) {
+                    PlotSeries r11;
+                    r11.name = wxT("Ref S11");
+                    r11.x = rxMHz;
+                    r11.y = computeVnaTrace(c.refSweep.freqHz, c.refSweep.s11, fmt);
+                    r11.color = wxColour(110, 145, 185);
+                    r11.dashed = true;
+                    r11.lineWidth = 1;
+                    series.push_back(std::move(r11));
+                }
+                if (st.showS21) {
+                    PlotSeries r21;
+                    r21.name = wxT("Ref S21");
+                    r21.x = rxMHz;
+                    r21.y = computeVnaTrace(c.refSweep.freqHz, c.refSweep.s21, fmt);
+                    r21.color = wxColour(200, 140, 115);
+                    r21.dashed = true;
+                    r21.lineWidth = 1;
+                    series.push_back(std::move(r21));
+                }
+            }
+        } else {
+            cfg.autoX = false;
+            cfg.xMinFixed = std::max(0.001, c.startMHz);
+            cfg.xMaxFixed = std::max(cfg.xMinFixed + 0.1, c.stopMHz);
+        }
+
+        splitChPlots_[i]->setConfig(cfg);
+        if (c.currentSweep.empty()) {
+            splitChPlots_[i]->clearMarkers();
+            splitChPlots_[i]->setSeries(std::move(series));
+        } else {
+            bool anyActive = false;
+            for (const auto& m : st.vnaMarkers.markers) {
+                if (m.active) { anyActive = true; break; }
+            }
+            if (anyActive) {
+                splitChPlots_[i]->setSeries(std::move(series));
+                splitChPlots_[i]->setMarkersState(st.vnaMarkers.markers, st.vnaMarkers.activeIdx);
+            } else {
+                splitChPlots_[i]->clearMarkers();
+                splitChPlots_[i]->setSeries(std::move(series));
+                st.vnaMarkers.markers = splitChPlots_[i]->markers();
+                st.vnaMarkers.activeIdx = splitChPlots_[i]->activeMarkerIndex();
+            }
+        }
+        vnaSplitGridSizer_->Add(splitChPlots_[i], 1, wxEXPAND);
+    }
+
+    vnaSplitGridPanel_->Layout();
+    vnaSplitGridPanel_->Thaw();
+}
+
 void MainFrame::updateVnaPlots() {
-    PlotConfig cfg;
-    cfg.title = tr(StrId::PlotVnaTitle);
-    cfg.xLabel = tr(StrId::ColFreqMHz);
     int fmtIdx = std::clamp(vnaFormatChoice_->GetSelection(), 0, 6);
     VnaFormat fmt = static_cast<VnaFormat>(fmtIdx);
+    activeCh().vnaFormatIdx = fmtIdx;
+
+    const bool splitMode = (multiChViewMode_ == MultiChViewMode::SplitGrid);
+    if (vnaSplitter_->IsShown() == splitMode) {
+        vnaSplitter_->Show(!splitMode);
+        vnaSplitGridPanel_->Show(splitMode);
+        if (vnaTabSizer_ && vnaSplitter_->GetParent()) {
+            vnaSplitter_->GetParent()->Layout();
+        }
+    }
+    if (splitMode) {
+        updateSplitGridPlots(fmt);
+    }
+
+    const auto& act = activeCore();
+    const bool overlayMode = (multiChViewMode_ == MultiChViewMode::OverlayActiveSpan ||
+                              multiChViewMode_ == MultiChViewMode::OverlayFullSpan);
+
+    PlotConfig cfg;
+    cfg.title = wxString::Format(wxT("[Ch%d] %s"), activeChannel_ + 1, tr(StrId::PlotVnaTitle));
+    cfg.xLabel = tr(StrId::ColFreqMHz);
     cfg.y1Label = vnaFormatChoice_->GetString(fmtIdx);
+    cfg.logX = activeCh().vnaLogX;
     cfg.y1PreferFixed = (fmt == VnaFormat::LogMag);
-    const ManualYRange& yr = vnaYRanges_[fmtIdx];
+    const ManualYRange& yr = activeCh().vnaYRanges[fmtIdx];
     cfg.autoY1 = yr.autoScale;
     cfg.y1Min = yr.minVal;
     cfg.y1Max = yr.maxVal;
 
+    if (multiChViewMode_ == MultiChViewMode::OverlayActiveSpan) {
+        double sMHz = !act.currentSweep.empty() ? (act.currentSweep.freqHz.front() / 1e6) : act.startMHz;
+        double eMHz = !act.currentSweep.empty() ? (act.currentSweep.freqHz.back() / 1e6) : act.stopMHz;
+        if (cfg.logX && sMHz <= 0.0) {
+            sMHz = 1e-6;
+        }
+        if (eMHz > sMHz) {
+            cfg.autoX = false;
+            cfg.xMinFixed = sMHz;
+            cfg.xMaxFixed = eMHz;
+        }
+    }
+
+    wxString actPrefix = overlayMode ? wxString::Format(wxT("Ch%d "), activeChannel_ + 1) : wxString();
     std::vector<PlotSeries> series;
-    if (!currentSweep_.empty()) {
-        std::vector<double> xMHz(currentSweep_.size());
-        for (size_t i = 0; i < currentSweep_.size(); ++i) {
-            xMHz[i] = currentSweep_.freqHz[i] / 1e6;
+    if (!act.currentSweep.empty()) {
+        std::vector<double> xMHz(act.currentSweep.size());
+        for (size_t i = 0; i < act.currentSweep.size(); ++i) {
+            xMHz[i] = act.currentSweep.freqHz[i] / 1e6;
         }
         if (chkShowS11_->GetValue()) {
             PlotSeries s11;
-            s11.name = wxT("S11");
+            s11.name = actPrefix + wxT("S11");
             s11.x = xMHz;
-            s11.y = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s11, fmt);
+            s11.y = computeVnaTrace(act.currentSweep.freqHz, act.currentSweep.s11, fmt);
             s11.color = wxColour(0, 114, 189);
             series.push_back(std::move(s11));
         }
         if (chkShowS21_->GetValue()) {
             PlotSeries s21;
-            s21.name = wxT("S21");
+            s21.name = actPrefix + wxT("S21");
             s21.x = xMHz;
-            s21.y = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s21, fmt);
+            s21.y = computeVnaTrace(act.currentSweep.freqHz, act.currentSweep.s21, fmt);
             s21.color = wxColour(217, 83, 25);
             series.push_back(std::move(s21));
         }
-        if (gateCfg_.enabled && chkShowUngated_->GetValue()) {
-            const auto& ug11 = (currentSweep_.s11Cal.size() == currentSweep_.size()) ? currentSweep_.s11Cal : currentSweep_.s11;
-            const auto& ug21 = (currentSweep_.s21Cal.size() == currentSweep_.size()) ? currentSweep_.s21Cal : currentSweep_.s21;
-            if (chkShowS11_->GetValue() && (gateCfg_.target == GateTarget::S11 || gateCfg_.target == GateTarget::Both)) {
+        if (act.gateCfg.enabled && chkShowUngated_->GetValue()) {
+            const auto& ug11 = (act.currentSweep.s11Cal.size() == act.currentSweep.size())
+                                   ? act.currentSweep.s11Cal
+                                   : act.currentSweep.s11;
+            const auto& ug21 = (act.currentSweep.s21Cal.size() == act.currentSweep.size())
+                                   ? act.currentSweep.s21Cal
+                                   : act.currentSweep.s21;
+            if (chkShowS11_->GetValue() &&
+                (act.gateCfg.target == GateTarget::S11 || act.gateCfg.target == GateTarget::Both)) {
                 PlotSeries u11;
-                u11.name = tr(StrId::TraceUngated) + wxT(" S11");
+                u11.name = actPrefix + tr(StrId::TraceUngated) + wxT(" S11");
                 u11.x = xMHz;
-                u11.y = computeVnaTrace(currentSweep_.freqHz, ug11, fmt);
+                u11.y = computeVnaTrace(act.currentSweep.freqHz, ug11, fmt);
                 u11.color = wxColour(135, 160, 185);
                 u11.dashed = true;
                 u11.lineWidth = 1;
                 series.push_back(std::move(u11));
             }
-            if (chkShowS21_->GetValue() && (gateCfg_.target == GateTarget::S21 || gateCfg_.target == GateTarget::Both)) {
+            if (chkShowS21_->GetValue() &&
+                (act.gateCfg.target == GateTarget::S21 || act.gateCfg.target == GateTarget::Both)) {
                 PlotSeries u21;
-                u21.name = tr(StrId::TraceUngated) + wxT(" S21");
+                u21.name = actPrefix + tr(StrId::TraceUngated) + wxT(" S21");
                 u21.x = xMHz;
-                u21.y = computeVnaTrace(currentSweep_.freqHz, ug21, fmt);
+                u21.y = computeVnaTrace(act.currentSweep.freqHz, ug21, fmt);
                 u21.color = wxColour(210, 155, 130);
                 u21.dashed = true;
                 u21.lineWidth = 1;
                 series.push_back(std::move(u21));
             }
         }
-        if (hasRef_ && chkShowRef_->GetValue() && !refSweep_.empty()) {
-            std::vector<double> rxMHz(refSweep_.size());
-            for (size_t i = 0; i < refSweep_.size(); ++i) {
-                rxMHz[i] = refSweep_.freqHz[i] / 1e6;
+        if (act.hasRef && chkShowRef_->GetValue() && !act.refSweep.empty()) {
+            std::vector<double> rxMHz(act.refSweep.size());
+            for (size_t i = 0; i < act.refSweep.size(); ++i) {
+                rxMHz[i] = act.refSweep.freqHz[i] / 1e6;
             }
             if (chkShowS11_->GetValue()) {
                 PlotSeries r11;
-                r11.name = wxT("Ref S11");
+                r11.name = actPrefix + wxT("Ref S11");
                 r11.x = rxMHz;
-                r11.y = computeVnaTrace(refSweep_.freqHz, refSweep_.s11, fmt);
+                r11.y = computeVnaTrace(act.refSweep.freqHz, act.refSweep.s11, fmt);
                 r11.color = wxColour(110, 145, 185);
                 r11.dashed = true;
                 r11.lineWidth = 1;
@@ -1324,9 +2476,9 @@ void MainFrame::updateVnaPlots() {
             }
             if (chkShowS21_->GetValue()) {
                 PlotSeries r21;
-                r21.name = wxT("Ref S21");
+                r21.name = actPrefix + wxT("Ref S21");
                 r21.x = rxMHz;
-                r21.y = computeVnaTrace(refSweep_.freqHz, refSweep_.s21, fmt);
+                r21.y = computeVnaTrace(act.refSweep.freqHz, act.refSweep.s21, fmt);
                 r21.color = wxColour(200, 140, 115);
                 r21.dashed = true;
                 r21.lineWidth = 1;
@@ -1335,30 +2487,125 @@ void MainFrame::updateVnaPlots() {
         }
     }
 
-    vnaPlot_->setConfig(cfg);
-    vnaPlot_->setSeries(std::move(series));
+    std::vector<SmithOverlayTrace> smithOverlays;
+    if (overlayMode) {
+        for (int i = 0; i < kMaxChannels; ++i) {
+            if (i == activeChannel_) continue;
+            const auto& oc = channels_[i].core;
+            if (oc.currentSweep.empty()) continue;
 
-    smithPlot_->setTitle(tr(StrId::PlotSmithTitle));
+            std::vector<double> oxMHz(oc.currentSweep.size());
+            for (size_t k = 0; k < oc.currentSweep.size(); ++k) {
+                oxMHz[k] = oc.currentSweep.freqHz[k] / 1e6;
+            }
+            if (chkShowS11_->GetValue()) {
+                PlotSeries os11;
+                os11.name = wxString::Format(wxT("Ch%d S11"), i + 1);
+                os11.x = oxMHz;
+                os11.y = computeVnaTrace(oc.currentSweep.freqHz, oc.currentSweep.s11, fmt);
+                os11.color = overlayS11Color(i);
+                os11.lineWidth = 2;
+                series.push_back(std::move(os11));
+
+                SmithOverlayTrace sov;
+                sov.name = wxString::Format(wxT("Ch%d S11"), i + 1);
+                sov.s11 = oc.currentSweep.s11;
+                sov.color = overlayS11Color(i);
+                smithOverlays.push_back(std::move(sov));
+            }
+            if (chkShowS21_->GetValue()) {
+                PlotSeries os21;
+                os21.name = wxString::Format(wxT("Ch%d S21"), i + 1);
+                os21.x = oxMHz;
+                os21.y = computeVnaTrace(oc.currentSweep.freqHz, oc.currentSweep.s21, fmt);
+                os21.color = overlayS21Color(i);
+                os21.lineWidth = 2;
+                series.push_back(std::move(os21));
+            }
+        }
+    }
+
+    vnaPlot_->setConfig(cfg);
+    if (act.currentSweep.empty() && !overlayMode) {
+        vnaPlot_->clearMarkers();
+        vnaPlot_->setSeries(std::move(series));
+    } else {
+        vnaPlot_->setSeries(std::move(series));
+        if (!act.currentSweep.empty()) {
+            bool anyActive = false;
+            for (const auto& m : activeCh().vnaMarkers.markers) {
+                if (m.active) { anyActive = true; break; }
+            }
+            if (!anyActive) {
+                activeCh().vnaMarkers.markers = vnaPlot_->markers();
+                activeCh().vnaMarkers.activeIdx = vnaPlot_->activeMarkerIndex();
+            }
+        }
+    }
+
+    smithPlot_->setTitle(wxString::Format(wxT("[Ch%d] %s"), activeChannel_ + 1, tr(StrId::PlotSmithTitle)));
+    smithPlot_->setActiveTraceLabel(wxString::Format(wxT("Ch%d S11"), activeChannel_ + 1));
+    smithPlot_->setOverlayTraces(std::move(smithOverlays));
     smithPlot_->setData(
-        currentSweep_.freqHz,
-        currentSweep_.s11,
-        refSweep_.s11,
-        hasRef_ && chkShowRef_->GetValue(),
-        z0_);
+        act.currentSweep.freqHz,
+        act.currentSweep.s11,
+        act.refSweep.s11,
+        act.hasRef && chkShowRef_->GetValue(),
+        act.z0Ohm);
+}
+
+bool MainFrame::saveSplitGridPng(const wxString& path) {
+    const std::vector<int> vis = collectSplitGridChannels();
+    const int rows = 2;
+    const int cols = (vis.size() <= 2) ? 1 : 2;
+    wxSize sz = vnaSplitGridPanel_->IsShown() ? vnaSplitGridPanel_->GetClientSize() : wxSize(1200, 800);
+    int w = std::max(1100, sz.GetWidth());
+    int h = std::max(720, sz.GetHeight());
+
+    wxBitmap bmp(w, h, 24);
+    wxMemoryDC fullDc(bmp);
+    fullDc.SetBackground(wxBrush(wxColour(240, 244, 248)));
+    fullDc.Clear();
+
+    const int gap = 4;
+    const int cellW = std::max(200, (w - gap * (cols - 1)) / cols);
+    const int cellH = std::max(160, (h - gap * (rows - 1)) / rows);
+
+    for (size_t idx = 0; idx < vis.size(); ++idx) {
+        int ch = vis[idx];
+        int r = static_cast<int>(idx) / cols;
+        int c = static_cast<int>(idx) % cols;
+        wxBitmap cellBmp(cellW, cellH, 24);
+        wxMemoryDC cellDc(cellBmp);
+        splitChPlots_[ch]->renderToDC(cellDc, cellW, cellH);
+        cellDc.SelectObject(wxNullBitmap);
+        fullDc.DrawBitmap(cellBmp, c * (cellW + gap), r * (cellH + gap), false);
+    }
+    fullDc.SelectObject(wxNullBitmap);
+    return bmp.SaveFile(path, wxBITMAP_TYPE_PNG);
 }
 
 void MainFrame::updateImpedanceViews() {
+    auto& st = activeCh();
+    auto& c = st.core;
     int mIdx = std::max(0, impMethodChoice_->GetSelection());
     ImpedanceMethod method = static_cast<ImpedanceMethod>(mIdx);
-    currentImp_ = computeImpedanceSweep(currentSweep_, method, z0_);
+    c.impMethod = method;
+    st.currentImp = computeImpedanceSweep(c.currentSweep, method, c.z0Ohm);
 
     int pIdx = std::clamp(impPlotModeChoice_->GetSelection(), 0, 3);
+    st.impPlotModeIdx = pIdx;
+    st.impModelIdx = std::clamp(impModelChoice_->GetSelection(), 0, 1);
+    if (chkImpLogX_) {
+        st.impLogX = chkImpLogX_->GetValue();
+    }
+
     PlotConfig cfg;
-    cfg.title = tr(StrId::PlotImpTitle);
+    cfg.title = wxString::Format(wxT("[Ch%d] %s"), activeChannel_ + 1, tr(StrId::PlotImpTitle));
     cfg.xLabel = tr(StrId::ColFreqMHz);
-    cfg.logX = true;
-    const ManualYRange& y1r = impY1Ranges_[pIdx];
-    const ManualYRange& y2r = impY2Ranges_[pIdx];
+    cfg.logX = st.impLogX;
+    const ManualYRange& y1r = st.impY1Ranges[pIdx];
+    const ManualYRange& y2r = st.impY2Ranges[pIdx];
     cfg.autoY1 = y1r.autoScale;
     cfg.y1Min = y1r.minVal;
     cfg.y1Max = y1r.maxVal;
@@ -1367,14 +2614,13 @@ void MainFrame::updateImpedanceViews() {
     cfg.y2Max = y2r.maxVal;
 
     std::vector<PlotSeries> series;
-    if (!currentImp_.empty()) {
-        std::vector<double> xMHz(currentImp_.size());
-        for (size_t i = 0; i < currentImp_.size(); ++i) {
-            xMHz[i] = currentImp_[i].freqHz / 1e6;
+    if (!st.currentImp.empty()) {
+        std::vector<double> xMHz(st.currentImp.size());
+        for (size_t i = 0; i < st.currentImp.size(); ++i) {
+            xMHz[i] = st.currentImp[i].freqHz / 1e6;
         }
 
         if (pIdx == 0) {
-            // |Z| (log) + Phase (deg)
             cfg.logY1 = true;
             cfg.hasY2 = true;
             cfg.y1Label = wxT("|Z| (Ohm)");
@@ -1387,14 +2633,13 @@ void MainFrame::updateImpedanceViews() {
             zSer.color = wxColour(0, 114, 189);
             phSer.color = wxColour(217, 83, 25);
             phSer.secondaryY = true;
-            for (const auto& pt : currentImp_) {
+            for (const auto& pt : st.currentImp) {
                 zSer.y.push_back(std::max(1e-4, pt.magZ));
                 phSer.y.push_back(pt.phaseDeg);
             }
             series.push_back(std::move(zSer));
             series.push_back(std::move(phSer));
         } else if (pIdx == 1) {
-            // Rs & Xs (or Rp & Xp)
             bool parallel = (impModelChoice_->GetSelection() == 1);
             cfg.logY1 = false;
             cfg.hasY2 = true;
@@ -1408,14 +2653,13 @@ void MainFrame::updateImpedanceViews() {
             rSer.color = wxColour(0, 114, 189);
             xSer.color = wxColour(217, 83, 25);
             xSer.secondaryY = true;
-            for (const auto& pt : currentImp_) {
+            for (const auto& pt : st.currentImp) {
                 rSer.y.push_back(parallel ? pt.rp : pt.rs);
                 xSer.y.push_back(parallel ? pt.xp : pt.xs);
             }
             series.push_back(std::move(rSer));
             series.push_back(std::move(xSer));
         } else if (pIdx == 2) {
-            // Ls (uH) & Q
             bool parallel = (impModelChoice_->GetSelection() == 1);
             cfg.logY1 = false;
             cfg.hasY2 = true;
@@ -1429,14 +2673,13 @@ void MainFrame::updateImpedanceViews() {
             lSer.color = wxColour(0, 114, 189);
             qSer.color = wxColour(40, 150, 70);
             qSer.secondaryY = true;
-            for (const auto& pt : currentImp_) {
+            for (const auto& pt : st.currentImp) {
                 lSer.y.push_back((parallel ? pt.lp : pt.ls) * 1e6);
                 qSer.y.push_back(std::min(pt.q, 2000.0));
             }
             series.push_back(std::move(lSer));
             series.push_back(std::move(qSer));
         } else {
-            // Cs (pF) & D
             bool parallel = (impModelChoice_->GetSelection() == 1);
             cfg.logY1 = false;
             cfg.hasY2 = true;
@@ -1450,7 +2693,7 @@ void MainFrame::updateImpedanceViews() {
             cSer.color = wxColour(0, 114, 189);
             dSer.color = wxColour(180, 70, 170);
             dSer.secondaryY = true;
-            for (const auto& pt : currentImp_) {
+            for (const auto& pt : st.currentImp) {
                 cSer.y.push_back((parallel ? pt.cp : pt.cs) * 1e12);
                 dSer.y.push_back(std::min(pt.d, 100.0));
             }
@@ -1463,14 +2706,15 @@ void MainFrame::updateImpedanceViews() {
     impPlot_->setSeries(std::move(series));
 
     double mx = impPlot_->markerX(0);
-    if (mx <= 0.0 && !currentImp_.empty()) {
-        mx = currentImp_[currentImp_.size() / 2].freqHz / 1e6;
+    if (mx <= 0.0 && !st.currentImp.empty()) {
+        mx = st.currentImp[st.currentImp.size() / 2].freqHz / 1e6;
     }
     updateLcrReadout(mx);
 }
 
 void MainFrame::updateLcrReadout(double freqMHz) {
-    if (currentImp_.empty()) {
+    const auto& impVec = activeCh().currentImp;
+    if (impVec.empty()) {
         valLcrFreq_->SetLabel(wxT("---"));
         valLcrZ_->SetLabel(wxT("---"));
         valLcrR_->SetLabel(wxT("---"));
@@ -1484,16 +2728,16 @@ void MainFrame::updateLcrReadout(double freqMHz) {
 
     double targetHz = freqMHz * 1e6;
     size_t bestIdx = 0;
-    double bestDiff = std::abs(currentImp_[0].freqHz - targetHz);
-    for (size_t i = 1; i < currentImp_.size(); ++i) {
-        double d = std::abs(currentImp_[i].freqHz - targetHz);
+    double bestDiff = std::abs(impVec[0].freqHz - targetHz);
+    for (size_t i = 1; i < impVec.size(); ++i) {
+        double d = std::abs(impVec[i].freqHz - targetHz);
         if (d < bestDiff) {
             bestDiff = d;
             bestIdx = i;
         }
     }
 
-    const auto& pt = currentImp_[bestIdx];
+    const auto& pt = impVec[bestIdx];
     valLcrFreq_->SetLabel(wxString::FromUTF8(formatFreq(pt.freqHz).c_str()));
     valLcrZ_->SetLabel(wxString::Format(
         wxT("%s / %.2f deg"), wxString::FromUTF8(formatImpedance(pt.magZ).c_str()), pt.phaseDeg));
@@ -1515,7 +2759,7 @@ void MainFrame::updateLcrReadout(double freqMHz) {
         wxString::FromUTF8(formatCapacitance(pt.cp).c_str())));
     valLcrQD_->SetLabel(wxString::Format(wxT("%.3f / %.4f"), pt.q, pt.d));
 
-    auto srf = findSelfResonantFrequency(currentImp_);
+    auto srf = findSelfResonantFrequency(impVec);
     if (srf.has_value()) {
         valLcrSrf_->SetLabel(wxString::FromUTF8(formatFreq(*srf).c_str()));
     } else {
@@ -1524,30 +2768,36 @@ void MainFrame::updateLcrReadout(double freqMHz) {
 }
 
 void MainFrame::updateTdrView() {
+    auto& st = activeCh();
+    const auto& c = st.core;
+
     PlotConfig cfg;
-    cfg.title = tr(StrId::PlotTdrTitle);
-    const bool useTime = (gateCfg_.unit == GateUnit::TimeNs);
+    cfg.title = wxString::Format(wxT("[Ch%d] %s"), activeChannel_ + 1, tr(StrId::PlotTdrTitle));
+    const bool useTime = (c.gateCfg.unit == GateUnit::TimeNs);
     cfg.xLabel = useTime ? tr(StrId::AxisTimeNs) : tr(StrId::AxisDistanceM);
     cfg.y1Label = tr(StrId::AxisAmplitude);
-    cfg.autoY1 = tdrYRange_.autoScale;
-    cfg.y1Min = tdrYRange_.minVal;
-    cfg.y1Max = tdrYRange_.maxVal;
+    cfg.autoY1 = st.tdrYRange.autoScale;
+    cfg.y1Min = st.tdrYRange.minVal;
+    cfg.y1Max = st.tdrYRange.maxVal;
 
     std::vector<PlotSeries> series;
-    if (currentSweep_.size() >= 4) {
+    if (c.currentSweep.size() >= 4) {
         double vf = 0.66;
         txtTdrVf_->GetValue().ToDouble(&vf);
         vf = std::clamp(vf, 0.05, 1.0);
-        WindowType win = static_cast<WindowType>(std::clamp(tdrWinChoice_->GetSelection(), 0, 2));
+        const int winIdx = std::clamp(tdrWinChoice_->GetSelection(), 0, 2);
         const int modeIdx = std::clamp(tdrModeChoice_->GetSelection(), 0, 2);
-        const bool isTx = (gateCfg_.target == GateTarget::S21);
+        st.tdrWinIdx = winIdx;
+        st.tdrModeIdx = modeIdx;
+        WindowType win = static_cast<WindowType>(winIdx);
+        const bool isTx = (c.gateCfg.target == GateTarget::S21);
 
         const auto& ungatedS = isTx
-            ? ((currentSweep_.s21Cal.size() == currentSweep_.size()) ? currentSweep_.s21Cal : currentSweep_.s21)
-            : ((currentSweep_.s11Cal.size() == currentSweep_.size()) ? currentSweep_.s11Cal : currentSweep_.s11);
-        const auto& gatedS = isTx ? currentSweep_.s21 : currentSweep_.s11;
+            ? ((c.currentSweep.s21Cal.size() == c.currentSweep.size()) ? c.currentSweep.s21Cal : c.currentSweep.s21)
+            : ((c.currentSweep.s11Cal.size() == c.currentSweep.size()) ? c.currentSweep.s11Cal : c.currentSweep.s11);
+        const auto& gatedS = isTx ? c.currentSweep.s21 : c.currentSweep.s11;
 
-        TdrResult tdrUg = computeTdr(currentSweep_.freqHz, ungatedS, vf, win, isTx);
+        TdrResult tdrUg = computeTdr(c.currentSweep.freqHz, ungatedS, vf, win, isTx);
         if (!tdrUg.distanceM.empty()) {
             auto pickY = [&](const TdrResult& r) -> const std::vector<double>& {
                 if (modeIdx == 1) return r.step;
@@ -1556,7 +2806,7 @@ void MainFrame::updateTdrView() {
             };
             const auto& xVecUg = useTime ? tdrUg.timeNs : tdrUg.distanceM;
 
-            if (gateCfg_.enabled) {
+            if (c.gateCfg.enabled) {
                 PlotSeries sUg;
                 sUg.name = tr(StrId::TraceUngated);
                 sUg.x = xVecUg;
@@ -1566,7 +2816,7 @@ void MainFrame::updateTdrView() {
                 sUg.lineWidth = 1;
                 series.push_back(std::move(sUg));
 
-                TdrResult tdrG = computeTdr(currentSweep_.freqHz, gatedS, vf, win, isTx);
+                TdrResult tdrG = computeTdr(c.currentSweep.freqHz, gatedS, vf, win, isTx);
                 PlotSeries sG;
                 sG.name = tr(StrId::TraceGated);
                 sG.x = useTime ? tdrG.timeNs : tdrG.distanceM;
@@ -1604,11 +2854,11 @@ void MainFrame::updateTdrView() {
         valTdrPeak_->SetLabel(wxT("---"));
     }
 
-    cfg.highlightBand.enabled = gateCfg_.enabled;
-    cfg.highlightBand.draggable = gateCfg_.enabled;
-    cfg.highlightBand.xStart = gateCfg_.startValue;
-    cfg.highlightBand.xStop = gateCfg_.stopValue;
-    if (gateCfg_.mode == GateMode::Bandpass) {
+    cfg.highlightBand.enabled = c.gateCfg.enabled;
+    cfg.highlightBand.draggable = c.gateCfg.enabled;
+    cfg.highlightBand.xStart = c.gateCfg.startValue;
+    cfg.highlightBand.xStop = c.gateCfg.stopValue;
+    if (c.gateCfg.mode == GateMode::Bandpass) {
         cfg.highlightBand.fillColor = wxColour(40, 180, 90, 48);
         cfg.highlightBand.borderColor = wxColour(20, 140, 60);
     } else {
@@ -1624,24 +2874,26 @@ void MainFrame::updateDataTable() {
     dataTable_->Freeze();
     dataTable_->DeleteAllItems();
 
-    if (!currentSweep_.empty()) {
-        auto s11Db = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s11, VnaFormat::LogMag);
-        auto s11Deg = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s11, VnaFormat::PhaseDeg);
-        auto vswr = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s11, VnaFormat::VSWR);
-        auto s21Db = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s21, VnaFormat::LogMag);
-        auto s21Deg = computeVnaTrace(currentSweep_.freqHz, currentSweep_.s21, VnaFormat::PhaseDeg);
+    const auto& sw = activeCore().currentSweep;
+    const auto& impVec = activeCh().currentImp;
+    if (!sw.empty()) {
+        auto s11Db = computeVnaTrace(sw.freqHz, sw.s11, VnaFormat::LogMag);
+        auto s11Deg = computeVnaTrace(sw.freqHz, sw.s11, VnaFormat::PhaseDeg);
+        auto vswr = computeVnaTrace(sw.freqHz, sw.s11, VnaFormat::VSWR);
+        auto s21Db = computeVnaTrace(sw.freqHz, sw.s21, VnaFormat::LogMag);
+        auto s21Deg = computeVnaTrace(sw.freqHz, sw.s21, VnaFormat::PhaseDeg);
 
-        for (size_t i = 0; i < currentSweep_.size(); ++i) {
+        for (size_t i = 0; i < sw.size(); ++i) {
             long row = dataTable_->InsertItem(static_cast<long>(i), wxString::Format(wxT("%zu"), i));
-            dataTable_->SetItem(row, 1, wxString::Format(wxT("%.4f"), currentSweep_.freqHz[i] / 1e6));
+            dataTable_->SetItem(row, 1, wxString::Format(wxT("%.4f"), sw.freqHz[i] / 1e6));
             dataTable_->SetItem(row, 2, wxString::Format(wxT("%.2f"), s11Db[i]));
             dataTable_->SetItem(row, 3, wxString::Format(wxT("%.1f"), s11Deg[i]));
             dataTable_->SetItem(row, 4, wxString::Format(wxT("%.2f"), vswr[i]));
             dataTable_->SetItem(row, 5, wxString::Format(wxT("%.2f"), s21Db[i]));
             dataTable_->SetItem(row, 6, wxString::Format(wxT("%.1f"), s21Deg[i]));
 
-            if (i < currentImp_.size()) {
-                const auto& imp = currentImp_[i];
+            if (i < impVec.size()) {
+                const auto& imp = impVec[i];
                 dataTable_->SetItem(row, 7, wxString::Format(wxT("%.2f"), imp.magZ));
                 dataTable_->SetItem(row, 8, wxString::Format(wxT("%.1f"), imp.phaseDeg));
                 dataTable_->SetItem(row, 9, wxString::Format(wxT("%.2f"), imp.rs));
@@ -1659,59 +2911,155 @@ void MainFrame::updateDataTable() {
 }
 
 void MainFrame::updateCalButtonLabels() {
+    const auto& cal = activeCore().calData;
     auto fmtBtn = [](StrId id, bool done) {
         return tr(id) + (done ? wxT(" [OK]") : wxT(""));
     };
-    btnCalOpen_->SetLabel(fmtBtn(StrId::BtnOpen, calData_.hasOpen));
-    btnCalShort_->SetLabel(fmtBtn(StrId::BtnShort, calData_.hasShort));
-    btnCalLoad_->SetLabel(fmtBtn(StrId::BtnLoad, calData_.hasLoad));
-    btnCalIso_->SetLabel(fmtBtn(StrId::BtnIso, calData_.hasIso));
-    btnCalThru_->SetLabel(fmtBtn(StrId::BtnThru, calData_.hasThru));
+    btnCalOpen_->SetLabel(fmtBtn(StrId::BtnOpen, cal.hasOpen));
+    btnCalShort_->SetLabel(fmtBtn(StrId::BtnShort, cal.hasShort));
+    btnCalLoad_->SetLabel(fmtBtn(StrId::BtnLoad, cal.hasLoad));
+    btnCalIso_->SetLabel(fmtBtn(StrId::BtnIso, cal.hasIso));
+    btnCalThru_->SetLabel(fmtBtn(StrId::BtnThru, cal.hasThru));
     updateLeftPanelLayout();
 }
 
 void MainFrame::updateCalibrationStatus() {
+    const auto& cal = activeCore().calData;
+    const auto& sw = activeCore().currentSweep;
     wxString status;
     bool ready = false;
-    if (calData_.canApply1Port() && calData_.canApply2Port()) {
+    if (cal.canApply1Port() && cal.canApply2Port()) {
         status = tr(StrId::CalReady2Port);
         ready = true;
-    } else if (calData_.canApply1Port()) {
+    } else if (cal.canApply1Port()) {
         status = tr(StrId::CalReady1Port);
         ready = true;
-    } else if (calData_.canApplyTrl()) {
+    } else if (cal.canApplyTrl()) {
         status = tr(StrId::CalReadyTrl);
         ready = true;
     } else {
         status = tr(StrId::CalUncalibrated);
     }
 
-    if (!calData_.calKit.isAllIdeal()) {
-        wxString kitShort = wxString::FromUTF8(calData_.calKit.name.c_str());
+    if (!cal.calKit.isAllIdeal()) {
+        wxString kitShort = wxString::FromUTF8(cal.calKit.name.c_str());
         if (kitShort.length() > 14) {
             kitShort = kitShort.Left(13) + wxT("...");
         }
         status += wxT(" [") + kitShort + wxT("]");
     }
-    if (calData_.canApplyTrl() && calData_.canApply1Port()) {
+    if (cal.canApplyTrl() && cal.canApply1Port()) {
         status += wxT(" [+TRL]");
     }
 
     lblCalStatus_->SetLabel(status);
     lblCalStatus_->SetForegroundColour(ready ? wxColour(20, 120, 45) : wxColour(120, 90, 20));
 
-    wxString tip = wxT("Cal Kit: ") + wxString::FromUTF8(calData_.calKit.name.c_str());
-    if (calData_.canApplyTrl()) {
-        tip += wxT("\nTRL: ") + wxString::FromUTF8(calData_.trl.statusSummary.c_str());
+    wxString tip = wxT("Cal Kit: ") + wxString::FromUTF8(cal.calKit.name.c_str());
+    if (cal.canApplyTrl()) {
+        tip += wxT("\nTRL: ") + wxString::FromUTF8(cal.trl.statusSummary.c_str());
     }
-    if (!currentSweep_.empty()) {
+    if (!sw.empty()) {
         std::string warn;
-        if (calData_.calKit.checkSweepFreqWarnings(currentSweep_.freqHz.front(), currentSweep_.freqHz.back(), warn) &&
+        if (cal.calKit.checkSweepFreqWarnings(sw.freqHz.front(), sw.freqHz.back(), warn) &&
             !warn.empty()) {
             tip += wxT("\n") + wxString::FromUTF8(warn.c_str());
         }
     }
     lblCalStatus_->SetToolTip(tip);
+}
+
+void MainFrame::onSelectChannelBtn(wxCommandEvent& evt) {
+    int chIdx = evt.GetId() - ID_BTN_CH1;
+    switchActiveChannel(chIdx);
+}
+
+void MainFrame::onSelectChannelMenu(wxCommandEvent& evt) {
+    int chIdx = evt.GetId() - ID_MENU_CH1;
+    switchActiveChannel(chIdx);
+}
+
+void MainFrame::onAltSweepToggle(wxCommandEvent& evt) {
+    if (evt.GetId() == ID_MENU_ALT_SWEEP) {
+        if (auto* item = GetMenuBar()->FindItem(ID_MENU_ALT_SWEEP)) {
+            altSweepEnabled_ = item->IsChecked();
+        }
+    } else {
+        altSweepEnabled_ = chkAltSweep_->GetValue();
+    }
+    // Ensure at least activeChannel_ is checked if user turns on Alt Sweep when all are unchecked
+    if (altSweepEnabled_) {
+        bool anyOn = false;
+        for (int i = 0; i < kMaxChannels; ++i) {
+            if (channels_[i].core.sweepEnabled) { anyOn = true; break; }
+        }
+        if (!anyOn) {
+            channels_[activeChannel_].core.sweepEnabled = true;
+        }
+    }
+    updateChannelUiIndicators();
+    syncSharedSweepConfig();
+    if (multiChViewMode_ == MultiChViewMode::SplitGrid) {
+        updateVnaPlots();
+    }
+}
+
+void MainFrame::onAltTargetToggle(wxCommandEvent& evt) {
+    int id = evt.GetId();
+    int chIdx = -1;
+    bool checked = false;
+    if (id >= ID_CHK_ALT_CH1 && id <= ID_CHK_ALT_CH4) {
+        chIdx = id - ID_CHK_ALT_CH1;
+        checked = chkChanSweep_[chIdx]->GetValue();
+    } else if (id >= ID_MENU_ALT_TGT_1 && id <= ID_MENU_ALT_TGT_4) {
+        chIdx = id - ID_MENU_ALT_TGT_1;
+        if (auto* item = GetMenuBar()->FindItem(id)) {
+            checked = item->IsChecked();
+        }
+    }
+    if (chIdx >= 0 && chIdx < kMaxChannels) {
+        channels_[chIdx].core.sweepEnabled = checked;
+        updateChannelUiIndicators();
+        syncSharedSweepConfig();
+        if (multiChViewMode_ == MultiChViewMode::SplitGrid) {
+            updateVnaPlots();
+        }
+    }
+}
+
+void MainFrame::onCopyChannelBtn(wxCommandEvent&) {
+    wxMenu popup;
+    for (int i = 0; i < kMaxChannels; ++i) {
+        if (i == activeChannel_) continue;
+        wxString chName = wxString::Format(wxT("Ch%d"), i + 1);
+        popup.Append(ID_CHAN_COPY_WITH_CAL_1 + i, wxString::Format(tr(StrId::MenuCopyWithCalFmt), chName));
+    }
+    popup.AppendSeparator();
+    for (int i = 0; i < kMaxChannels; ++i) {
+        if (i == activeChannel_) continue;
+        wxString chName = wxString::Format(wxT("Ch%d"), i + 1);
+        popup.Append(ID_CHAN_COPY_NO_CAL_1 + i, wxString::Format(tr(StrId::MenuCopyNoCalFmt), chName));
+    }
+    PopupMenu(&popup);
+}
+
+void MainFrame::onCopyChannelMenuItem(wxCommandEvent& evt) {
+    int id = evt.GetId();
+    if (id >= ID_CHAN_COPY_WITH_CAL_1 && id <= ID_CHAN_COPY_WITH_CAL_4) {
+        copyChannelTo(activeChannel_, id - ID_CHAN_COPY_WITH_CAL_1, true);
+    } else if (id >= ID_CHAN_COPY_NO_CAL_1 && id <= ID_CHAN_COPY_NO_CAL_4) {
+        copyChannelTo(activeChannel_, id - ID_CHAN_COPY_NO_CAL_1, false);
+    }
+}
+
+void MainFrame::onResetChannelCmd(wxCommandEvent&) {
+    resetActiveChannel(true);
+}
+
+void MainFrame::onMultiChViewChanged(wxCommandEvent&) {
+    int sel = std::clamp(chViewChoice_->GetSelection(), 0, 3);
+    multiChViewMode_ = static_cast<MultiChViewMode>(sel);
+    updateVnaPlots();
 }
 
 void MainFrame::onRefreshPorts(wxCommandEvent&) {
@@ -1760,16 +3108,18 @@ void MainFrame::onContSweep(wxCommandEvent&) { startWorker(WorkerTask::Continuou
 void MainFrame::onStopSweep(wxCommandEvent&) { stopRequested_.store(true); }
 
 void MainFrame::onStoreRef(wxCommandEvent&) {
-    if (!currentSweep_.empty()) {
-        refSweep_ = currentSweep_;
-        hasRef_ = true;
+    auto& c = activeCore();
+    if (!c.currentSweep.empty()) {
+        c.refSweep = c.currentSweep;
+        c.hasRef = true;
         updateVnaPlots();
     }
 }
 
 void MainFrame::onClearRef(wxCommandEvent&) {
-    hasRef_ = false;
-    refSweep_.clear();
+    auto& c = activeCore();
+    c.hasRef = false;
+    c.refSweep.clear();
     updateVnaPlots();
 }
 
@@ -1785,13 +3135,14 @@ void MainFrame::onCaptureCal(wxCommandEvent& evt) {
 }
 
 void MainFrame::onResetCal(wxCommandEvent&) {
-    calData_.clear();
+    activeCore().calData.clear();
     updateCalButtonLabels();
     updateCalibrationStatus();
     recomputeAndRefreshViews();
 }
 
 void MainFrame::onApplyCalToggle(wxCommandEvent& evt) {
+    if (updatingChannelUi_) return;
     bool checked = chkApplyCal_->GetValue();
     if (evt.GetId() == ID_CAL_APPLY) {
         if (auto* item = GetMenuBar()->FindItem(ID_CAL_APPLY)) {
@@ -1801,50 +3152,62 @@ void MainFrame::onApplyCalToggle(wxCommandEvent& evt) {
     } else if (auto* item = GetMenuBar()->FindItem(ID_CAL_APPLY)) {
         item->Check(checked);
     }
-    calData_.enabled = checked;
+    activeCore().calData.enabled = checked;
     recomputeAndRefreshViews();
 }
 
 void MainFrame::onCalParamChanged(wxCommandEvent&) {
+    if (updatingChannelUi_) return;
+    saveUiToChannel(activeChannel_);
+    syncSharedSweepConfig();
     recomputeAndRefreshViews();
 }
 
 void MainFrame::syncVnaScaleControls() {
     updatingScaleFields_ = true;
     int fmtIdx = std::clamp(vnaFormatChoice_->GetSelection(), 0, 6);
-    syncYRangeWidgets(vnaYRanges_[fmtIdx], chkVnaAutoY_, txtVnaYMin_, txtVnaYMax_);
+    syncYRangeWidgets(activeCh().vnaYRanges[fmtIdx], chkVnaAutoY_, txtVnaYMin_, txtVnaYMax_);
     updatingScaleFields_ = false;
 }
 
 void MainFrame::syncImpScaleControls() {
     updatingScaleFields_ = true;
     int pIdx = std::clamp(impPlotModeChoice_->GetSelection(), 0, 3);
-    syncYRangeWidgets(impY1Ranges_[pIdx], chkImpAutoY1_, txtImpY1Min_, txtImpY1Max_);
-    syncYRangeWidgets(impY2Ranges_[pIdx], chkImpAutoY2_, txtImpY2Min_, txtImpY2Max_);
+    syncYRangeWidgets(activeCh().impY1Ranges[pIdx], chkImpAutoY1_, txtImpY1Min_, txtImpY1Max_);
+    syncYRangeWidgets(activeCh().impY2Ranges[pIdx], chkImpAutoY2_, txtImpY2Min_, txtImpY2Max_);
     updatingScaleFields_ = false;
 }
 
 void MainFrame::syncTdrScaleControls() {
     updatingScaleFields_ = true;
-    syncYRangeWidgets(tdrYRange_, chkTdrAutoY_, txtTdrYMin_, txtTdrYMax_);
+    syncYRangeWidgets(activeCh().tdrYRange, chkTdrAutoY_, txtTdrYMin_, txtTdrYMax_);
     updatingScaleFields_ = false;
 }
 
-void MainFrame::onVnaDisplayChanged(wxCommandEvent&) { updateVnaPlots(); }
+void MainFrame::onVnaDisplayChanged(wxCommandEvent&) {
+    if (updatingChannelUi_) return;
+    saveUiToChannel(activeChannel_);
+    updateVnaPlots();
+}
 
 void MainFrame::onVnaFormatChanged(wxCommandEvent&) {
+    if (updatingChannelUi_) return;
+    activeCh().vnaFormatIdx = std::clamp(vnaFormatChoice_->GetSelection(), 0, 6);
     syncVnaScaleControls();
     updateVnaPlots();
 }
 
 void MainFrame::onVnaScaleChanged(wxCommandEvent&) {
-    if (updatingScaleFields_) return;
+    if (updatingScaleFields_ || updatingChannelUi_) return;
     int fmtIdx = std::clamp(vnaFormatChoice_->GetSelection(), 0, 6);
-    ManualYRange& r = vnaYRanges_[fmtIdx];
+    ManualYRange& r = activeCh().vnaYRanges[fmtIdx];
     const bool newAuto = chkVnaAutoY_->GetValue();
     if (newAuto != r.autoScale) {
         r.autoScale = newAuto;
-        seedRangeFromPlotIfNeeded(r, vnaPlot_->lastY1Min(), vnaPlot_->lastY1Max());
+        XYPlotPanel* srcPlot = (multiChViewMode_ == MultiChViewMode::SplitGrid)
+                                   ? splitChPlots_[activeChannel_]
+                                   : vnaPlot_;
+        seedRangeFromPlotIfNeeded(r, srcPlot->lastY1Min(), srcPlot->lastY1Max());
         syncVnaScaleControls();
         updateVnaPlots();
         return;
@@ -1856,22 +3219,26 @@ void MainFrame::onVnaScaleChanged(wxCommandEvent&) {
 
 void MainFrame::onAutoScaleVna(wxCommandEvent&) {
     int fmtIdx = std::clamp(vnaFormatChoice_->GetSelection(), 0, 6);
-    vnaYRanges_[fmtIdx].autoScale = true;
+    activeCh().vnaYRanges[fmtIdx].autoScale = true;
     syncVnaScaleControls();
     updateVnaPlots();
 }
 
 void MainFrame::onImpedanceChanged(wxCommandEvent&) {
+    if (updatingChannelUi_) return;
+    if (chkImpLogX_) {
+        activeCh().impLogX = chkImpLogX_->GetValue();
+    }
     syncImpScaleControls();
     updateImpedanceViews();
     updateDataTable();
 }
 
 void MainFrame::onImpScaleChanged(wxCommandEvent&) {
-    if (updatingScaleFields_) return;
+    if (updatingScaleFields_ || updatingChannelUi_) return;
     int pIdx = std::clamp(impPlotModeChoice_->GetSelection(), 0, 3);
-    ManualYRange& y1r = impY1Ranges_[pIdx];
-    ManualYRange& y2r = impY2Ranges_[pIdx];
+    ManualYRange& y1r = activeCh().impY1Ranges[pIdx];
+    ManualYRange& y2r = activeCh().impY2Ranges[pIdx];
     const bool newAuto1 = chkImpAutoY1_->GetValue();
     const bool newAuto2 = chkImpAutoY2_->GetValue();
     if (newAuto1 != y1r.autoScale || newAuto2 != y2r.autoScale) {
@@ -1900,113 +3267,119 @@ void MainFrame::onImpScaleChanged(wxCommandEvent&) {
 }
 
 void MainFrame::onTdrChanged(wxCommandEvent&) {
+    if (updatingChannelUi_) return;
     recomputeAndRefreshViews(false);
 }
 
 void MainFrame::onTdrScaleChanged(wxCommandEvent&) {
-    if (updatingScaleFields_) return;
+    if (updatingScaleFields_ || updatingChannelUi_) return;
+    ManualYRange& trange = activeCh().tdrYRange;
     const bool newAuto = chkTdrAutoY_->GetValue();
-    if (newAuto != tdrYRange_.autoScale) {
-        tdrYRange_.autoScale = newAuto;
-        seedRangeFromPlotIfNeeded(tdrYRange_, tdrPlot_->lastY1Min(), tdrPlot_->lastY1Max());
+    if (newAuto != trange.autoScale) {
+        trange.autoScale = newAuto;
+        seedRangeFromPlotIfNeeded(trange, tdrPlot_->lastY1Min(), tdrPlot_->lastY1Max());
         syncTdrScaleControls();
         updateTdrView();
         return;
     }
-    if (!tdrYRange_.autoScale && tryParseYRange(txtTdrYMin_, txtTdrYMax_, false, tdrYRange_)) {
+    if (!trange.autoScale && tryParseYRange(txtTdrYMin_, txtTdrYMax_, false, trange)) {
         updateTdrView();
     }
 }
 
 void MainFrame::syncGateControlsFromConfig() {
+    const auto& g = activeCore().gateCfg;
     updatingGateFields_ = true;
-    chkGateEnable_->SetValue(gateCfg_.enabled);
-    gateModeChoice_->SetSelection(static_cast<int>(gateCfg_.mode));
-    gateShapeChoice_->SetSelection(static_cast<int>(gateCfg_.shape));
-    gateTargetChoice_->SetSelection(static_cast<int>(gateCfg_.target));
-    gateUnitChoice_->SetSelection(static_cast<int>(gateCfg_.unit));
-    chkGateEdgeNorm_->SetValue(gateCfg_.edgeRenormalize);
-    txtGateStart_->SetValue(wxString::Format(wxT("%.3f"), gateCfg_.startValue));
-    txtGateStop_->SetValue(wxString::Format(wxT("%.3f"), gateCfg_.stopValue));
+    chkGateEnable_->SetValue(g.enabled);
+    if (gateModeChoice_->GetCount() > 0) gateModeChoice_->SetSelection(static_cast<int>(g.mode));
+    if (gateShapeChoice_->GetCount() > 0) gateShapeChoice_->SetSelection(static_cast<int>(g.shape));
+    if (gateTargetChoice_->GetCount() > 0) gateTargetChoice_->SetSelection(static_cast<int>(g.target));
+    if (gateUnitChoice_->GetCount() > 0) gateUnitChoice_->SetSelection(static_cast<int>(g.unit));
+    chkGateEdgeNorm_->SetValue(g.edgeRenormalize);
+    txtGateStart_->SetValue(wxString::Format(wxT("%.3f"), g.startValue));
+    txtGateStop_->SetValue(wxString::Format(wxT("%.3f"), g.stopValue));
     updatingGateFields_ = false;
 }
 
 void MainFrame::parseGateControlsIntoConfig() {
-    if (updatingGateFields_) return;
-    gateCfg_.enabled = chkGateEnable_->GetValue();
-    gateCfg_.mode = static_cast<GateMode>(std::clamp(gateModeChoice_->GetSelection(), 0, 1));
-    gateCfg_.shape = static_cast<GateShape>(std::clamp(gateShapeChoice_->GetSelection(), 0, 3));
-    gateCfg_.target = static_cast<GateTarget>(std::clamp(gateTargetChoice_->GetSelection(), 0, 2));
-    gateCfg_.unit = static_cast<GateUnit>(std::clamp(gateUnitChoice_->GetSelection(), 0, 1));
-    gateCfg_.edgeRenormalize = chkGateEdgeNorm_->GetValue();
+    if (updatingGateFields_ || updatingChannelUi_) return;
+    auto& g = activeCore().gateCfg;
+    g.enabled = chkGateEnable_->GetValue();
+    g.mode = static_cast<GateMode>(std::clamp(gateModeChoice_->GetSelection(), 0, 1));
+    g.shape = static_cast<GateShape>(std::clamp(gateShapeChoice_->GetSelection(), 0, 3));
+    g.target = static_cast<GateTarget>(std::clamp(gateTargetChoice_->GetSelection(), 0, 2));
+    g.unit = static_cast<GateUnit>(std::clamp(gateUnitChoice_->GetSelection(), 0, 1));
+    g.edgeRenormalize = chkGateEdgeNorm_->GetValue();
 
     double vf = 0.66;
     if (txtTdrVf_->GetValue().ToDouble(&vf)) {
-        gateCfg_.velocityFactor = std::clamp(vf, 0.05, 1.0);
+        g.velocityFactor = std::clamp(vf, 0.05, 1.0);
     }
-    double v0 = gateCfg_.startValue;
-    double v1 = gateCfg_.stopValue;
+    double v0 = g.startValue;
+    double v1 = g.stopValue;
     if (txtGateStart_->GetValue().ToDouble(&v0)) {
-        gateCfg_.startValue = v0;
+        g.startValue = v0;
     }
     if (txtGateStop_->GetValue().ToDouble(&v1)) {
-        gateCfg_.stopValue = v1;
+        g.stopValue = v1;
     }
 }
 
 void MainFrame::onGateChanged(wxCommandEvent&) {
-    if (updatingGateFields_) return;
+    if (updatingGateFields_ || updatingChannelUi_) return;
     parseGateControlsIntoConfig();
     recomputeAndRefreshViews(true);
 }
 
 void MainFrame::onGateUnitChanged(wxCommandEvent&) {
-    if (updatingGateFields_) return;
-    GateUnit oldUnit = gateCfg_.unit;
+    if (updatingGateFields_ || updatingChannelUi_) return;
+    auto& g = activeCore().gateCfg;
+    GateUnit oldUnit = g.unit;
     GateUnit newUnit = static_cast<GateUnit>(std::clamp(gateUnitChoice_->GetSelection(), 0, 1));
     if (oldUnit != newUnit) {
         double vf = 0.66;
         if (txtTdrVf_->GetValue().ToDouble(&vf)) {
-            gateCfg_.velocityFactor = std::clamp(vf, 0.05, 1.0);
+            g.velocityFactor = std::clamp(vf, 0.05, 1.0);
         }
-        bool isTx = (gateCfg_.target == GateTarget::S21);
-        double t0 = gateValueToTimeSec(gateCfg_.startValue, oldUnit, gateCfg_.velocityFactor, isTx);
-        double t1 = gateValueToTimeSec(gateCfg_.stopValue, oldUnit, gateCfg_.velocityFactor, isTx);
-        gateCfg_.unit = newUnit;
-        gateCfg_.startValue = timeSecToGateValue(t0, newUnit, gateCfg_.velocityFactor, isTx);
-        gateCfg_.stopValue = timeSecToGateValue(t1, newUnit, gateCfg_.velocityFactor, isTx);
+        bool isTx = (g.target == GateTarget::S21);
+        double t0 = gateValueToTimeSec(g.startValue, oldUnit, g.velocityFactor, isTx);
+        double t1 = gateValueToTimeSec(g.stopValue, oldUnit, g.velocityFactor, isTx);
+        g.unit = newUnit;
+        g.startValue = timeSecToGateValue(t0, newUnit, g.velocityFactor, isTx);
+        g.stopValue = timeSecToGateValue(t1, newUnit, g.velocityFactor, isTx);
         syncGateControlsFromConfig();
     }
     recomputeAndRefreshViews(true);
 }
 
 void MainFrame::onGateToPeak(wxCommandEvent&) {
-    if (currentSweep_.size() < 4) return;
+    auto& c = activeCore();
+    if (c.currentSweep.size() < 4) return;
     double vf = 0.66;
     if (txtTdrVf_->GetValue().ToDouble(&vf)) {
-        gateCfg_.velocityFactor = std::clamp(vf, 0.05, 1.0);
+        c.gateCfg.velocityFactor = std::clamp(vf, 0.05, 1.0);
     }
     WindowType win = static_cast<WindowType>(std::clamp(tdrWinChoice_->GetSelection(), 0, 2));
-    bool isTx = (gateCfg_.target == GateTarget::S21);
+    bool isTx = (c.gateCfg.target == GateTarget::S21);
     const auto& ugS = isTx
-        ? ((currentSweep_.s21Cal.size() == currentSweep_.size()) ? currentSweep_.s21Cal : currentSweep_.s21)
-        : ((currentSweep_.s11Cal.size() == currentSweep_.size()) ? currentSweep_.s11Cal : currentSweep_.s11);
-    TdrResult r = computeTdr(currentSweep_.freqHz, ugS, gateCfg_.velocityFactor, win, isTx);
+        ? ((c.currentSweep.s21Cal.size() == c.currentSweep.size()) ? c.currentSweep.s21Cal : c.currentSweep.s21)
+        : ((c.currentSweep.s11Cal.size() == c.currentSweep.size()) ? c.currentSweep.s11Cal : c.currentSweep.s11);
+    TdrResult r = computeTdr(c.currentSweep.freqHz, ugS, c.gateCfg.velocityFactor, win, isTx);
     if (r.distanceM.empty()) return;
 
-    const bool useTime = (gateCfg_.unit == GateUnit::TimeNs);
+    const bool useTime = (c.gateCfg.unit == GateUnit::TimeNs);
     double center = (tdrModeChoice_->GetSelection() == 2)
         ? (useTime ? r.bandpassPeakTimeNs : r.bandpassPeakDistanceM)
-        : (useTime ? gateValueToTimeSec(r.peakDistanceM, GateUnit::DistanceM, gateCfg_.velocityFactor, isTx) * 1e9
+        : (useTime ? gateValueToTimeSec(r.peakDistanceM, GateUnit::DistanceM, c.gateCfg.velocityFactor, isTx) * 1e9
                    : r.peakDistanceM);
-    double freqSpan = currentSweep_.freqHz.back() - currentSweep_.freqHz.front();
+    double freqSpan = c.currentSweep.freqHz.back() - c.currentSweep.freqHz.front();
     double resTimeSec = (freqSpan > 0.0) ? (3.0 / freqSpan) : 2e-9;
-    double halfWidth = timeSecToGateValue(resTimeSec, gateCfg_.unit, gateCfg_.velocityFactor, isTx);
+    double halfWidth = timeSecToGateValue(resTimeSec, c.gateCfg.unit, c.gateCfg.velocityFactor, isTx);
     halfWidth = std::max(halfWidth, useTime ? 1.5 : 0.25);
 
-    gateCfg_.enabled = true;
-    gateCfg_.startValue = std::max(0.0, center - halfWidth);
-    gateCfg_.stopValue = center + halfWidth;
+    c.gateCfg.enabled = true;
+    c.gateCfg.startValue = std::max(0.0, center - halfWidth);
+    c.gateCfg.stopValue = center + halfWidth;
     syncGateControlsFromConfig();
     recomputeAndRefreshViews(true);
 }
@@ -2036,26 +3409,29 @@ void MainFrame::onImportTouchstone(wxCommandEvent&) {
         wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
         return;
     }
+    auto& c = activeCore();
     if (importedZ0 > 0.0) {
-        z0_ = importedZ0;
-        txtZ0_->SetValue(wxString::Format(wxT("%.6g"), z0_));
+        c.z0Ohm = importedZ0;
+        txtZ0_->SetValue(wxString::Format(wxT("%.6g"), c.z0Ohm));
     }
-    currentSweep_ = std::move(loaded);
+    c.currentSweep = std::move(loaded);
     recomputeAndRefreshViews();
-    SetStatusText(tr(StrId::MsgImported), 0);
+    SetStatusText(wxString::Format(wxT("[Ch%d] %s"), activeChannel_ + 1, tr(StrId::MsgImported)), 0);
 }
 
 void MainFrame::onExportS1P(wxCommandEvent&) {
-    if (currentSweep_.empty()) {
+    const auto& c = activeCore();
+    if (c.currentSweep.empty()) {
         wxMessageBox(tr(StrId::MsgNoData), tr(StrId::MsgErrorTitle), wxOK | wxICON_WARNING, this);
         return;
     }
-    wxFileDialog dlg(this, tr(StrId::MenuExportS1P), wxEmptyString, wxT("measurement.s1p"),
+    wxFileDialog dlg(this, tr(StrId::MenuExportS1P), wxEmptyString,
+                     wxString::Format(wxT("ch%d_measurement.s1p"), activeChannel_ + 1),
                      wxT("Touchstone S1P (*.s1p)|*.s1p"), wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
     if (dlg.ShowModal() != wxID_OK) return;
     std::string err;
-    std::string gateNote = gateCfg_.enabled ? describeTimeGate(gateCfg_) : "";
-    if (!exportTouchstoneS1P(std::string(dlg.GetPath().ToUTF8()), currentSweep_, z0_, err, gateNote)) {
+    std::string gateNote = c.gateCfg.enabled ? describeTimeGate(c.gateCfg) : "";
+    if (!exportTouchstoneS1P(std::string(dlg.GetPath().ToUTF8()), c.currentSweep, c.z0Ohm, err, gateNote)) {
         wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
         return;
     }
@@ -2063,16 +3439,18 @@ void MainFrame::onExportS1P(wxCommandEvent&) {
 }
 
 void MainFrame::onExportS2P(wxCommandEvent&) {
-    if (currentSweep_.empty()) {
+    const auto& c = activeCore();
+    if (c.currentSweep.empty()) {
         wxMessageBox(tr(StrId::MsgNoData), tr(StrId::MsgErrorTitle), wxOK | wxICON_WARNING, this);
         return;
     }
-    wxFileDialog dlg(this, tr(StrId::MenuExportS2P), wxEmptyString, wxT("measurement.s2p"),
+    wxFileDialog dlg(this, tr(StrId::MenuExportS2P), wxEmptyString,
+                     wxString::Format(wxT("ch%d_measurement.s2p"), activeChannel_ + 1),
                      wxT("Touchstone S2P (*.s2p)|*.s2p"), wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
     if (dlg.ShowModal() != wxID_OK) return;
     std::string err;
-    std::string gateNote = gateCfg_.enabled ? describeTimeGate(gateCfg_) : "";
-    if (!exportTouchstoneS2P(std::string(dlg.GetPath().ToUTF8()), currentSweep_, z0_, err, gateNote)) {
+    std::string gateNote = c.gateCfg.enabled ? describeTimeGate(c.gateCfg) : "";
+    if (!exportTouchstoneS2P(std::string(dlg.GetPath().ToUTF8()), c.currentSweep, c.z0Ohm, err, gateNote)) {
         wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
         return;
     }
@@ -2080,16 +3458,18 @@ void MainFrame::onExportS2P(wxCommandEvent&) {
 }
 
 void MainFrame::onExportCsv(wxCommandEvent&) {
-    if (currentSweep_.empty()) {
+    const auto& c = activeCore();
+    if (c.currentSweep.empty()) {
         wxMessageBox(tr(StrId::MsgNoData), tr(StrId::MsgErrorTitle), wxOK | wxICON_WARNING, this);
         return;
     }
-    wxFileDialog dlg(this, tr(StrId::MenuExportCsv), wxEmptyString, wxT("measurement.csv"),
+    wxFileDialog dlg(this, tr(StrId::MenuExportCsv), wxEmptyString,
+                     wxString::Format(wxT("ch%d_measurement.csv"), activeChannel_ + 1),
                      wxT("CSV (*.csv)|*.csv"), wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
     if (dlg.ShowModal() != wxID_OK) return;
     std::string err;
-    std::string gateNote = gateCfg_.enabled ? describeTimeGate(gateCfg_) : "";
-    if (!exportCsv(std::string(dlg.GetPath().ToUTF8()), currentSweep_, currentImp_, err, gateNote)) {
+    std::string gateNote = c.gateCfg.enabled ? describeTimeGate(c.gateCfg) : "";
+    if (!exportCsv(std::string(dlg.GetPath().ToUTF8()), c.currentSweep, activeCh().currentImp, err, gateNote)) {
         wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
         return;
     }
@@ -2102,10 +3482,19 @@ void MainFrame::onExportPng(wxCommandEvent&) {
     if (dlg.ShowModal() != wxID_OK) return;
     int page = notebook_->GetSelection();
     bool ok = false;
-    if (page == 0) ok = vnaPlot_->savePng(dlg.GetPath());
-    else if (page == 1) ok = impPlot_->savePng(dlg.GetPath());
-    else if (page == 2) ok = tdrPlot_->savePng(dlg.GetPath());
-    else ok = smithPlot_->savePng(dlg.GetPath());
+    if (page == 0) {
+        if (multiChViewMode_ == MultiChViewMode::SplitGrid) {
+            ok = saveSplitGridPng(dlg.GetPath());
+        } else {
+            ok = vnaPlot_->savePng(dlg.GetPath());
+        }
+    } else if (page == 1) {
+        ok = impPlot_->savePng(dlg.GetPath());
+    } else if (page == 2) {
+        ok = tdrPlot_->savePng(dlg.GetPath());
+    } else {
+        ok = smithPlot_->savePng(dlg.GetPath());
+    }
 
     if (!ok) {
         wxMessageBox(wxT("Failed to save PNG image."), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
@@ -2126,15 +3515,16 @@ void MainFrame::onExportSmithPng(wxCommandEvent&) {
 }
 
 void MainFrame::onSaveCalFile(wxCommandEvent&) {
-    wxFileDialog dlg(this, tr(StrId::MenuCalSave), wxEmptyString, wxT("nanolite_vna.cal"),
+    wxFileDialog dlg(this, tr(StrId::MenuCalSave), wxEmptyString,
+                     wxString::Format(wxT("nanolite_ch%d.cal"), activeChannel_ + 1),
                      wxT("Calibration (*.cal)|*.cal"), wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
     if (dlg.ShowModal() != wxID_OK) return;
     std::string err;
-    if (!calData_.saveToFile(std::string(dlg.GetPath().ToUTF8()), err)) {
+    if (!activeCore().calData.saveToFile(std::string(dlg.GetPath().ToUTF8()), err)) {
         wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
         return;
     }
-    SetStatusText(tr(StrId::MsgCalSaved), 0);
+    SetStatusText(wxString::Format(wxT("[Ch%d] %s"), activeChannel_ + 1, tr(StrId::MsgCalSaved)), 0);
 }
 
 void MainFrame::onLoadCalFile(wxCommandEvent&) {
@@ -2142,17 +3532,18 @@ void MainFrame::onLoadCalFile(wxCommandEvent&) {
                      wxT("Calibration (*.cal)|*.cal"), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
     if (dlg.ShowModal() != wxID_OK) return;
     std::string err;
-    if (!calData_.loadFromFile(std::string(dlg.GetPath().ToUTF8()), err)) {
+    auto& cal = activeCore().calData;
+    if (!cal.loadFromFile(std::string(dlg.GetPath().ToUTF8()), err)) {
         wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
         return;
     }
-    chkApplyCal_->SetValue(calData_.enabled);
-    if (auto* item = GetMenuBar()->FindItem(ID_CAL_APPLY)) item->Check(calData_.enabled);
-    txtPortExtPs_->SetValue(wxString::Format(wxT("%.3g"), calData_.portExtensionPs));
+    chkApplyCal_->SetValue(cal.enabled);
+    if (auto* item = GetMenuBar()->FindItem(ID_CAL_APPLY)) item->Check(cal.enabled);
+    txtPortExtPs_->SetValue(wxString::Format(wxT("%.3g"), cal.portExtensionPs));
     updateCalButtonLabels();
     updateCalibrationStatus();
     recomputeAndRefreshViews();
-    SetStatusText(tr(StrId::MsgCalLoaded), 0);
+    SetStatusText(wxString::Format(wxT("[Ch%d] %s"), activeChannel_ + 1, tr(StrId::MsgCalLoaded)), 0);
 }
 
 bool MainFrame::runBlockingSingleSweepForDialog(SweepData& outRaw, std::string& outErr) {
@@ -2167,14 +3558,15 @@ bool MainFrame::runBlockingSingleSweepForDialog(SweepData& outRaw, std::string& 
         outErr = "Invalid sweep parameters (Start < Stop, Points >= 2, Z0 > 0).";
         return false;
     }
-    z0_ = z0;
+    activeCore().z0Ohm = z0;
     if (!device_.setIfbwHz(selectedIfbwHz(), outErr)) {
         return false;
     }
-    const bool ok = device_.sweep(startHz, stopHz, points, avg, outRaw, outErr, nullptr, nullptr);
+    const bool ok = device_.sweep(
+        startHz, stopHz, points, avg, outRaw, outErr, nullptr, nullptr, selectedSweepSpacing());
     device_.exitUsbDataMode();
     if (ok) {
-        currentSweep_ = outRaw;
+        activeCore().currentSweep = outRaw;
         recomputeAndRefreshViews();
     }
     return ok;
@@ -2187,29 +3579,31 @@ void MainFrame::onOpenCalKitTrlDialog(wxCommandEvent&) {
     cbs.runLiveSweep = [this](SweepData& outRaw, std::string& outErr) {
         return runBlockingSingleSweepForDialog(outRaw, outErr);
     };
-    cbs.getCurrentSweep = [this]() -> const SweepData& { return currentSweep_; };
+    cbs.getCurrentSweep = [this]() -> const SweepData& { return activeCore().currentSweep; };
     cbs.setCurrentSweep = [this](const SweepData& sw) {
-        currentSweep_ = sw;
+        activeCore().currentSweep = sw;
         recomputeAndRefreshViews();
     };
     cbs.getRefZ0 = [this]() {
-        double z = z0_;
+        double z = activeCore().z0Ohm;
         if (txtZ0_ && txtZ0_->GetValue().ToDouble(&z) && z > 0.0) {
             return z;
         }
-        return z0_;
+        return activeCore().z0Ohm;
     };
     cbs.onCalibrationChanged = [this]() {
         updateCalButtonLabels();
         updateCalibrationStatus();
+        updateChannelUiIndicators();
         updateLeftPanelLayout();
         recomputeAndRefreshViews();
     };
 
-    CalKitTrlDialog dlg(this, calData_, std::move(cbs));
+    CalKitTrlDialog dlg(this, activeCore().calData, std::move(cbs));
     dlg.ShowModal();
     updateCalButtonLabels();
     updateCalibrationStatus();
+    updateChannelUiIndicators();
     updateLeftPanelLayout();
     recomputeAndRefreshViews();
 }
@@ -2247,7 +3641,396 @@ void MainFrame::onExit(wxCommandEvent&) {
 void MainFrame::onClose(wxCloseEvent& evt) {
     stopWorker();
     device_.disconnect();
+    if (!smokeTestMode_) {
+        saveLastSessionOnExit();
+    }
     evt.Skip();
+}
+
+AppSetupState MainFrame::captureAppSetupState(bool includeCalibration, bool includeWindowGeometry) {
+    saveUiToChannel(activeChannel_);
+
+    AppSetupState st = AppSetupState::makeDefault();
+    st.language = (I18n::lang() == Lang::EN) ? "en" : "ja";
+    st.activeChannel = activeChannel_;
+    st.altSweepEnabled = altSweepEnabled_;
+    st.multiChViewMode = static_cast<int>(multiChViewMode_);
+    st.autoRestoreSession = autoRestoreSession_;
+
+    if (includeWindowGeometry) {
+        int portSel = portChoice_ ? portChoice_->GetSelection() : wxNOT_FOUND;
+        if (portSel >= 0 && portSel < static_cast<int>(ports_.size())) {
+            st.lastPort = ports_[static_cast<size_t>(portSel)].portName;
+        }
+        st.window.valid = true;
+        st.window.maximized = IsMaximized();
+        const wxSize sz = GetSize();
+        st.window.width = std::max(640, sz.GetWidth());
+        st.window.height = std::max(480, sz.GetHeight());
+        if (vnaSplitter_) {
+            st.window.vnaSashPos = std::max(220, vnaSplitter_->GetSashPosition());
+        }
+    }
+
+    auto copyY = [](const ManualYRange& src) -> YRangeState {
+        return {src.autoScale, src.minVal, src.maxVal, src.initialized};
+    };
+    auto copyMarkers = [](const SavedMarkerState& src) -> MarkerSetState {
+        MarkerSetState dst;
+        dst.activeIdx = std::clamp(src.activeIdx, 0, 3);
+        for (size_t k = 0; k < std::min<size_t>(src.markers.size(), dst.items.size()); ++k) {
+            dst.items[k].active = src.markers[k].active;
+            dst.items[k].x = src.markers[k].x;
+        }
+        return dst;
+    };
+
+    for (int i = 0; i < kMaxChannels; ++i) {
+        const auto& src = channels_[static_cast<size_t>(i)];
+        auto& dst = st.channels[static_cast<size_t>(i)];
+        dst.copyCoreFrom(src.core, includeCalibration);
+        dst.vnaFormatIdx = src.vnaFormatIdx;
+        dst.vnaLogX = src.vnaLogX;
+        dst.showS11 = src.showS11;
+        dst.showS21 = src.showS21;
+        dst.showRef = src.showRef;
+        dst.showUngated = src.showUngated;
+        for (size_t k = 0; k < dst.vnaYRanges.size(); ++k) dst.vnaYRanges[k] = copyY(src.vnaYRanges[k]);
+
+        dst.impModelIdx = src.impModelIdx;
+        dst.impPlotModeIdx = src.impPlotModeIdx;
+        dst.impLogX = src.impLogX;
+        for (size_t k = 0; k < dst.impY1Ranges.size(); ++k) dst.impY1Ranges[k] = copyY(src.impY1Ranges[k]);
+        for (size_t k = 0; k < dst.impY2Ranges.size(); ++k) dst.impY2Ranges[k] = copyY(src.impY2Ranges[k]);
+
+        dst.tdrWinIdx = src.tdrWinIdx;
+        dst.tdrModeIdx = src.tdrModeIdx;
+        dst.tdrYRange = copyY(src.tdrYRange);
+
+        dst.vnaMarkers = copyMarkers(src.vnaMarkers);
+        dst.impMarkers = copyMarkers(src.impMarkers);
+        dst.tdrMarkers = copyMarkers(src.tdrMarkers);
+    }
+    return st;
+}
+
+bool MainFrame::applyAppSetupState(
+    const AppSetupState& state,
+    StateLoadMode mode,
+    bool applyWindowGeometry,
+    std::string& err) {
+    bool applySettings = false;
+    bool applyCalibration = false;
+    if (!resolveStateLoadActions(state.scope, mode, applySettings, applyCalibration, err)) {
+        return false;
+    }
+
+    saveUiToChannel(activeChannel_);
+
+    auto toManualY = [](const YRangeState& src) -> ManualYRange {
+        return {src.autoScale, src.minVal, src.maxVal, src.initialized};
+    };
+    auto toSavedMarkers = [](const MarkerSetState& src) -> SavedMarkerState {
+        SavedMarkerState dst;
+        dst.markers = makeDefaultInactiveMarkers();
+        dst.activeIdx = std::clamp(src.activeIdx, 0, 3);
+        for (size_t k = 0; k < std::min(dst.markers.size(), src.items.size()); ++k) {
+            dst.markers[k].active = src.items[k].active;
+            dst.markers[k].x = src.items[k].x;
+        }
+        return dst;
+    };
+
+    for (int i = 0; i < kMaxChannels; ++i) {
+        const auto& src = state.channels[static_cast<size_t>(i)];
+        auto& dst = channels_[static_cast<size_t>(i)];
+        src.applyCoreTo(dst.core, applySettings, applyCalibration);
+        if (applySettings) {
+            dst.vnaFormatIdx = std::clamp(src.vnaFormatIdx, 0, 6);
+            dst.vnaLogX = src.vnaLogX;
+            dst.showS11 = src.showS11;
+            dst.showS21 = src.showS21;
+            dst.showRef = src.showRef;
+            dst.showUngated = src.showUngated;
+            for (size_t k = 0; k < dst.vnaYRanges.size(); ++k) dst.vnaYRanges[k] = toManualY(src.vnaYRanges[k]);
+
+            dst.impModelIdx = std::clamp(src.impModelIdx, 0, 1);
+            dst.impPlotModeIdx = std::clamp(src.impPlotModeIdx, 0, 3);
+            dst.impLogX = src.impLogX;
+            for (size_t k = 0; k < dst.impY1Ranges.size(); ++k) dst.impY1Ranges[k] = toManualY(src.impY1Ranges[k]);
+            for (size_t k = 0; k < dst.impY2Ranges.size(); ++k) dst.impY2Ranges[k] = toManualY(src.impY2Ranges[k]);
+
+            dst.tdrWinIdx = std::clamp(src.tdrWinIdx, 0, 2);
+            dst.tdrModeIdx = std::clamp(src.tdrModeIdx, 0, 2);
+            dst.tdrYRange = toManualY(src.tdrYRange);
+
+            dst.vnaMarkers = toSavedMarkers(src.vnaMarkers);
+            dst.impMarkers = toSavedMarkers(src.impMarkers);
+            dst.tdrMarkers = toSavedMarkers(src.tdrMarkers);
+        }
+        recomputeChannelData(i);
+    }
+
+    if (applySettings) {
+        altSweepEnabled_ = state.altSweepEnabled;
+        multiChViewMode_ = static_cast<MultiChViewMode>(std::clamp(state.multiChViewMode, 0, 3));
+        if (applyWindowGeometry) {
+            autoRestoreSession_ = state.autoRestoreSession;
+        }
+        activeChannel_ = std::clamp(state.activeChannel, 0, kMaxChannels - 1);
+        sharedActiveCh_.store(activeChannel_);
+
+        const Lang targetLang = (state.language == "en") ? Lang::EN : Lang::JA;
+        applyLanguage(targetLang);
+        if (chViewChoice_ && chViewChoice_->GetCount() > static_cast<unsigned int>(multiChViewMode_)) {
+            chViewChoice_->SetSelection(static_cast<int>(multiChViewMode_));
+        }
+        loadChannelToUi(activeChannel_);
+
+        if (applyWindowGeometry) {
+            if (!state.lastPort.empty() && portChoice_) {
+                for (size_t i = 0; i < ports_.size(); ++i) {
+                    if (ports_[i].portName == state.lastPort) {
+                        portChoice_->SetSelection(static_cast<int>(i));
+                        break;
+                    }
+                }
+            }
+            if (state.window.valid) {
+                const wxRect workArea = wxDisplay(this).GetClientArea();
+                const int maxW = std::max(FromDIP(640), workArea.width);
+                const int maxH = std::max(FromDIP(480), workArea.height);
+                const int w = std::clamp(state.window.width, GetMinSize().GetWidth(), maxW);
+                const int h = std::clamp(state.window.height, GetMinSize().GetHeight(), maxH);
+                SetSize(w, h);
+                if (state.window.maximized) {
+                    Maximize(true);
+                }
+                if (vnaSplitter_ && vnaSplitter_->IsSplit()) {
+                    const int maxSash = std::max(FromDIP(220), w - FromDIP(420));
+                    vnaSplitter_->SetSashPosition(std::clamp(state.window.vnaSashPos, FromDIP(220), maxSash));
+                }
+            }
+        }
+    } else if (applyCalibration) {
+        const auto& c = activeCore();
+        updatingChannelUi_ = true;
+        if (chkApplyCal_) chkApplyCal_->SetValue(c.calData.enabled);
+        if (auto* mb = GetMenuBar()) {
+            if (auto* item = mb->FindItem(ID_CAL_APPLY)) item->Check(c.calData.enabled);
+        }
+        if (txtPortExtPs_) txtPortExtPs_->SetValue(wxString::Format(wxT("%.6g"), c.calData.portExtensionPs));
+        if (txtZ0_) txtZ0_->SetValue(wxString::Format(wxT("%.6g"), c.z0Ohm));
+        updatingChannelUi_ = false;
+
+        updateCalButtonLabels();
+        updateCalibrationStatus();
+        updateChannelUiIndicators();
+        updateLeftPanelLayout();
+        recomputeAndRefreshViews(true);
+    }
+
+    syncSharedSweepConfig();
+    updateChannelUiIndicators();
+    return true;
+}
+
+void MainFrame::tryRestoreLastSessionOnStartup() {
+    const std::string path = defaultLastSessionPathUtf8();
+    std::error_code ec;
+    if (!std::filesystem::exists(std::filesystem::u8path(path), ec) || ec) {
+        return;
+    }
+    AppSetupState st;
+    std::string err;
+    if (!loadAppSetupState(path, st, err)) {
+        return;
+    }
+    autoRestoreSession_ = st.autoRestoreSession;
+    if (auto* mb = GetMenuBar()) {
+        if (auto* ar = mb->FindItem(ID_MENU_AUTO_RESTORE)) ar->Check(autoRestoreSession_);
+    }
+    if (!autoRestoreSession_) {
+        return;
+    }
+    std::string applyErr;
+    applyAppSetupState(st, StateLoadMode::Auto, true, applyErr);
+}
+
+void MainFrame::saveLastSessionOnExit() {
+    const std::string path = defaultLastSessionPathUtf8();
+    std::string err;
+    if (autoRestoreSession_) {
+        AppSetupState st = captureAppSetupState(true, true);
+        saveAppSetupState(path, st, StateScope::Full, err, true);
+    } else {
+        AppSetupState st = AppSetupState::makeDefault();
+        st.autoRestoreSession = false;
+        st.language = (I18n::lang() == Lang::EN) ? "en" : "ja";
+        saveAppSetupState(path, st, StateScope::SettingsOnly, err, false);
+    }
+}
+
+void MainFrame::onSaveState(wxCommandEvent&) {
+    wxFileDialog dlg(
+        this,
+        tr(StrId::MenuSaveState),
+        wxEmptyString,
+        wxT("nanolite_setup.vnas.json"),
+        wxT("NanoLite Setup + Cal (*.vnas.json)|*.vnas.json|JSON (*.json)|*.json"),
+        wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (dlg.ShowModal() != wxID_OK) return;
+
+    AppSetupState st = captureAppSetupState(true, false);
+    std::string err;
+    if (!saveAppSetupState(std::string(dlg.GetPath().ToUTF8()), st, StateScope::Full, err, false)) {
+        wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
+        return;
+    }
+    SetStatusText(tr(StrId::MsgStateSaved), 0);
+}
+
+void MainFrame::onSaveSettingsOnly(wxCommandEvent&) {
+    wxFileDialog dlg(
+        this,
+        tr(StrId::MenuSaveSettingsOnly),
+        wxEmptyString,
+        wxT("nanolite_preset.vnas.json"),
+        wxT("NanoLite Setup (*.vnas.json)|*.vnas.json|JSON (*.json)|*.json"),
+        wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (dlg.ShowModal() != wxID_OK) return;
+
+    AppSetupState st = captureAppSetupState(false, false);
+    std::string err;
+    if (!saveAppSetupState(std::string(dlg.GetPath().ToUTF8()), st, StateScope::SettingsOnly, err, false)) {
+        wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
+        return;
+    }
+    SetStatusText(tr(StrId::MsgStateSaved), 0);
+}
+
+void MainFrame::onSaveCalStateOnly(wxCommandEvent&) {
+    wxFileDialog dlg(
+        this,
+        tr(StrId::MenuSaveCalStateOnly),
+        wxEmptyString,
+        wxT("nanolite_allch_cal.vnacal.json"),
+        wxT("NanoLite Calibration State (*.vnacal.json)|*.vnacal.json|JSON (*.json)|*.json"),
+        wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (dlg.ShowModal() != wxID_OK) return;
+
+    AppSetupState st = captureAppSetupState(true, false);
+    std::string err;
+    if (!saveAppSetupState(std::string(dlg.GetPath().ToUTF8()), st, StateScope::CalibrationOnly, err, false)) {
+        wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
+        return;
+    }
+    SetStatusText(tr(StrId::MsgCalStateSaved), 0);
+}
+
+void MainFrame::onRecallState(wxCommandEvent&) {
+    if (workerRunning_.load()) return;
+    wxFileDialog dlg(
+        this,
+        tr(StrId::MenuRecallState),
+        wxEmptyString,
+        wxEmptyString,
+        wxT("NanoLite State (*.vnas.json;*.vnacal.json)|*.vnas.json;*.vnacal.json|JSON (*.json)|*.json|All files (*.*)|*.*"),
+        wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    if (dlg.ShowModal() != wxID_OK) return;
+
+    AppSetupState st;
+    std::string err;
+    if (!loadAppSetupState(std::string(dlg.GetPath().ToUTF8()), st, err) ||
+        !applyAppSetupState(st, StateLoadMode::Auto, false, err)) {
+        wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
+        return;
+    }
+    SetStatusText(
+        (st.scope == StateScope::CalibrationOnly) ? tr(StrId::MsgCalStateRecalled) : tr(StrId::MsgStateRecalled),
+        0);
+}
+
+void MainFrame::onRecallCalStateOnly(wxCommandEvent&) {
+    if (workerRunning_.load()) return;
+    wxFileDialog dlg(
+        this,
+        tr(StrId::MenuRecallCalStateOnly),
+        wxEmptyString,
+        wxEmptyString,
+        wxT("NanoLite Cal/Setup (*.vnacal.json;*.vnas.json)|*.vnacal.json;*.vnas.json|JSON (*.json)|*.json|All files (*.*)|*.*"),
+        wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    if (dlg.ShowModal() != wxID_OK) return;
+
+    AppSetupState st;
+    std::string err;
+    if (!loadAppSetupState(std::string(dlg.GetPath().ToUTF8()), st, err) ||
+        !applyAppSetupState(st, StateLoadMode::CalibrationOnly, false, err)) {
+        wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
+        return;
+    }
+    SetStatusText(tr(StrId::MsgCalStateRecalled), 0);
+}
+
+void MainFrame::onQuickSaveSlot(wxCommandEvent& evt) {
+    const int slot = evt.GetId() - ID_QUICK_SAVE_1 + 1;
+    if (slot < 1 || slot > kQuickStateSlots) return;
+    AppSetupState st = captureAppSetupState(true, false);
+    std::string err;
+    if (!saveAppSetupState(defaultQuickSlotPathUtf8(slot), st, StateScope::Full, err, false)) {
+        wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
+        return;
+    }
+    rebuildQuickSlotsMenu();
+    SetStatusText(wxString::Format(wxT("%s [Slot %d]"), tr(StrId::MsgStateSaved), slot), 0);
+}
+
+void MainFrame::onQuickRecallSlot(wxCommandEvent& evt) {
+    if (workerRunning_.load()) return;
+    const int slot = evt.GetId() - ID_QUICK_RECALL_1 + 1;
+    if (slot < 1 || slot > kQuickStateSlots) return;
+    AppSetupState st;
+    std::string err;
+    if (!loadAppSetupState(defaultQuickSlotPathUtf8(slot), st, err) ||
+        !applyAppSetupState(st, StateLoadMode::Auto, false, err)) {
+        wxMessageBox(wxString::FromUTF8(err.c_str()), tr(StrId::MsgErrorTitle), wxOK | wxICON_ERROR, this);
+        return;
+    }
+    SetStatusText(wxString::Format(wxT("%s [Slot %d]"), tr(StrId::MsgStateRecalled), slot), 0);
+}
+
+void MainFrame::onAutoRestoreToggle(wxCommandEvent&) {
+    if (auto* mb = GetMenuBar()) {
+        if (auto* item = mb->FindItem(ID_MENU_AUTO_RESTORE)) {
+            autoRestoreSession_ = item->IsChecked();
+        }
+    }
+}
+
+void MainFrame::onResetAllSettings(wxCommandEvent&) {
+    if (workerRunning_.load()) return;
+    if (wxMessageBox(
+            tr(StrId::MsgConfirmResetAll),
+            tr(StrId::MenuResetAllSettings),
+            wxYES_NO | wxICON_QUESTION,
+            this) != wxYES) {
+        return;
+    }
+    AppSetupState def = AppSetupState::makeDefault();
+    def.language = (I18n::lang() == Lang::EN) ? "en" : "ja";
+    def.autoRestoreSession = autoRestoreSession_;
+    for (int i = 0; i < kMaxChannels; ++i) {
+        channels_[static_cast<size_t>(i)].core.currentSweep.clear();
+        channels_[static_cast<size_t>(i)].core.refSweep.clear();
+        channels_[static_cast<size_t>(i)].core.hasRef = false;
+        channels_[static_cast<size_t>(i)].currentImp.clear();
+        if (splitChPlots_[static_cast<size_t>(i)]) {
+            splitChPlots_[static_cast<size_t>(i)]->clearMarkers();
+        }
+    }
+    std::string err;
+    applyAppSetupState(def, StateLoadMode::Full, false, err);
+    SetStatusText(tr(StrId::MsgAllSettingsReset), 0);
 }
 
 void MainFrame::loadSyntheticDemoForTest() {
@@ -2268,7 +4051,7 @@ void MainFrame::loadSyntheticDemoForTest() {
     demo.s21Cal = demo.s21Raw;
     demo.s11 = demo.s11Raw;
     demo.s21 = demo.s21Raw;
-    currentSweep_ = std::move(demo);
+    activeCore().currentSweep = std::move(demo);
     recomputeAndRefreshViews();
 }
 
@@ -2278,24 +4061,29 @@ bool MainFrame::verifyLeftPaneLayoutForTest() {
     const Lang origLang = I18n::lang();
     const wxArrayString origPorts = portChoice_->GetStrings();
     const int origPortSel = portChoice_->GetSelection();
-    const bool origOpen = calData_.hasOpen;
-    const bool origShort = calData_.hasShort;
-    const bool origLoad = calData_.hasLoad;
-    const bool origIso = calData_.hasIso;
-    const bool origThru = calData_.hasThru;
+    auto& cal = activeCore().calData;
+    const bool origOpen = cal.hasOpen;
+    const bool origShort = cal.hasShort;
+    const bool origLoad = cal.hasLoad;
+    const bool origIso = cal.hasIso;
+    const bool origThru = cal.hasThru;
 
     portChoice_->Append(wxT("COM99 - Very Long Standard Serial over Bluetooth Link Description (COM99)"));
     portChoice_->SetSelection(static_cast<int>(portChoice_->GetCount()) - 1);
-    calData_.hasOpen = true;
-    calData_.hasShort = true;
-    calData_.hasLoad = true;
-    calData_.hasIso = true;
-    calData_.hasThru = true;
+    cal.hasOpen = true;
+    cal.hasShort = true;
+    cal.hasLoad = true;
+    cal.hasIso = true;
+    cal.hasThru = true;
     updateCalButtonLabels();
+    updateChannelUiIndicators();
 
     const std::vector<wxWindow*> controls = {
         portChoice_, btnRefresh_, btnConnect_,
-        txtStartMHz_, txtStopMHz_, txtCenterMHz_, txtSpanMHz_, txtPoints_, txtAvg_, ifbwChoice_,
+        btnChan_[0], btnChan_[1], btnChan_[2], btnChan_[3],
+        chkAltSweep_, chkChanSweep_[0], chkChanSweep_[1], chkChanSweep_[2], chkChanSweep_[3],
+        btnCopyChan_, btnResetChan_,
+        txtStartMHz_, txtStopMHz_, txtCenterMHz_, txtSpanMHz_, txtPoints_, txtAvg_, ifbwChoice_, sweepSpacingChoice_,
         btnSingle_, btnCont_, btnStop_, btnStoreRef_, btnClearRef_,
         btnCalOpen_, btnCalShort_, btnCalLoad_, btnCalIso_, btnCalThru_, btnCalReset_,
         btnCalKitTrl_, chkApplyCal_, txtPortExtPs_, txtZ0_
@@ -2338,12 +4126,13 @@ bool MainFrame::verifyLeftPaneLayoutForTest() {
     if (origPortSel != wxNOT_FOUND && origPortSel < static_cast<int>(portChoice_->GetCount())) {
         portChoice_->SetSelection(origPortSel);
     }
-    calData_.hasOpen = origOpen;
-    calData_.hasShort = origShort;
-    calData_.hasLoad = origLoad;
-    calData_.hasIso = origIso;
-    calData_.hasThru = origThru;
+    cal.hasOpen = origOpen;
+    cal.hasShort = origShort;
+    cal.hasLoad = origLoad;
+    cal.hasIso = origIso;
+    cal.hasThru = origThru;
     updateCalButtonLabels();
+    updateChannelUiIndicators();
     applyLanguage(origLang);
     SendSizeEvent();
     updateLeftPanelLayout();
@@ -2352,14 +4141,14 @@ bool MainFrame::verifyLeftPaneLayoutForTest() {
 }
 
 bool MainFrame::verifyOffscreenRenderForTest() {
-    const TimeGateConfig origGate = gateCfg_;
+    const TimeGateConfig origGate = activeCore().gateCfg;
 
     // Test Bandpass and Notch gating + offscreen rendering
-    gateCfg_.enabled = true;
-    gateCfg_.mode = GateMode::Bandpass;
-    gateCfg_.unit = GateUnit::DistanceM;
-    gateCfg_.startValue = 0.2;
-    gateCfg_.stopValue = 2.0;
+    activeCore().gateCfg.enabled = true;
+    activeCore().gateCfg.mode = GateMode::Bandpass;
+    activeCore().gateCfg.unit = GateUnit::DistanceM;
+    activeCore().gateCfg.startValue = 0.2;
+    activeCore().gateCfg.stopValue = 2.0;
     syncGateControlsFromConfig();
     recomputeAndRefreshViews(true);
 
@@ -2370,24 +4159,24 @@ bool MainFrame::verifyOffscreenRenderForTest() {
     impPlot_->renderToDC(dc, 900, 560);
     tdrPlot_->renderToDC(dc, 900, 560);
 
-    gateCfg_.mode = GateMode::Notch;
+    activeCore().gateCfg.mode = GateMode::Notch;
     syncGateControlsFromConfig();
     recomputeAndRefreshViews(true);
     tdrPlot_->renderToDC(dc, 900, 560);
 
     // Test manual Y-axis scale rendering (VNA, Impedance Y1/Y2, TDR + degenerate safety)
-    const auto origVnaRanges = vnaYRanges_;
-    const auto origImpY1 = impY1Ranges_;
-    const auto origImpY2 = impY2Ranges_;
-    const auto origTdrY = tdrYRange_;
+    const auto origVnaRanges = activeCh().vnaYRanges;
+    const auto origImpY1 = activeCh().impY1Ranges;
+    const auto origImpY2 = activeCh().impY2Ranges;
+    const auto origTdrY = activeCh().tdrYRange;
     const int origVnaFmt = vnaFormatChoice_->GetSelection();
     const int origImpPlot = impPlotModeChoice_->GetSelection();
     const int origTdrMode = tdrModeChoice_->GetSelection();
 
-    vnaYRanges_[0] = {false, -60.0, 5.0, true};
-    impY1Ranges_[0] = {false, 1.0, 1000.0, true};
-    impY2Ranges_[0] = {false, -90.0, 90.0, true};
-    tdrYRange_ = {false, -0.5, 1.0, true};
+    activeCh().vnaYRanges[0] = {false, -60.0, 5.0, true};
+    activeCh().impY1Ranges[0] = {false, 1.0, 1000.0, true};
+    activeCh().impY2Ranges[0] = {false, -90.0, 90.0, true};
+    activeCh().tdrYRange = {false, -0.5, 1.0, true};
     syncVnaScaleControls();
     syncImpScaleControls();
     syncTdrScaleControls();
@@ -2400,16 +4189,16 @@ bool MainFrame::verifyOffscreenRenderForTest() {
 
     // Screenshot narrow dB scale [-0.6, 0.1], fine dB scale, and wide label margin expansion
     vnaFormatChoice_->SetSelection(0);
-    vnaYRanges_[0] = {false, -0.6, 0.1, true};
+    activeCh().vnaYRanges[0] = {false, -0.6, 0.1, true};
     updateVnaPlots();
     vnaPlot_->renderToDC(dc, 900, 560);
     const wxRect narrowRect = vnaPlot_->lastPlotRect();
 
-    vnaYRanges_[0] = {false, -0.0004, 0.0004, true};
+    activeCh().vnaYRanges[0] = {false, -0.0004, 0.0004, true};
     updateVnaPlots();
     vnaPlot_->renderToDC(dc, 900, 560);
 
-    vnaYRanges_[0] = {false, -10.0003, -9.9997, true};
+    activeCh().vnaYRanges[0] = {false, -10.0003, -9.9997, true};
     updateVnaPlots();
     vnaPlot_->renderToDC(dc, 900, 560);
     const wxRect wideRect = vnaPlot_->lastPlotRect();
@@ -2423,7 +4212,7 @@ bool MainFrame::verifyOffscreenRenderForTest() {
 
     // Impedance modes 0 (narrow log [20, 80]), 1 (Rp/Xp), 2 (Ls/Q), 3 (Cs/D)
     impPlotModeChoice_->SetSelection(0);
-    impY1Ranges_[0] = {false, 20.0, 80.0, true};
+    activeCh().impY1Ranges[0] = {false, 20.0, 80.0, true};
     updateImpedanceViews();
     impPlot_->renderToDC(dc, 900, 560);
     for (int pMode : {1, 2, 3}) {
@@ -2442,32 +4231,224 @@ bool MainFrame::verifyOffscreenRenderForTest() {
     // Degenerate manual scale bounds must render safely without hang or crash
     vnaFormatChoice_->SetSelection(0);
     impPlotModeChoice_->SetSelection(0);
-    vnaYRanges_[0] = {false, 10.0, -10.0, true};
-    impY1Ranges_[0] = {false, 0.0, 0.0, true};
+    activeCh().vnaYRanges[0] = {false, 10.0, -10.0, true};
+    activeCh().impY1Ranges[0] = {false, 0.0, 0.0, true};
     updateVnaPlots();
     updateImpedanceViews();
     vnaPlot_->renderToDC(dc, 900, 560);
     impPlot_->renderToDC(dc, 900, 560);
-    dc.SelectObject(wxNullBitmap);
 
+    // Restore scales before testing multi-channel features
     vnaFormatChoice_->SetSelection(origVnaFmt);
     impPlotModeChoice_->SetSelection(origImpPlot);
     tdrModeChoice_->SetSelection(origTdrMode);
-    vnaYRanges_ = origVnaRanges;
-    impY1Ranges_ = origImpY1;
-    impY2Ranges_ = origImpY2;
-    tdrYRange_ = origTdrY;
+    activeCh().vnaYRanges = origVnaRanges;
+    activeCh().impY1Ranges = origImpY1;
+    activeCh().impY2Ranges = origImpY2;
+    activeCh().tdrYRange = origTdrY;
     syncVnaScaleControls();
     syncImpScaleControls();
     syncTdrScaleControls();
+
+    // Multi-channel test: Copy Ch1 -> Ch2, switch to Ch2 with narrower UHF band, test Overlay & Split Grid
+    bool multiChOk = true;
+    {
+        copyChannelTo(0, 1, true);
+        switchActiveChannel(1);
+        if (activeChannel_ != 1) multiChOk = false;
+
+        txtStartMHz_->SetValue(wxT("430.0"));
+        txtStopMHz_->SetValue(wxT("440.0"));
+        syncCenterSpanFromStartStop();
+        SweepData ch2Demo;
+        for (int i = 0; i < 51; ++i) {
+            double f = 430e6 + (10e6 * i) / 50.0;
+            double detune = (f - 435e6) / 1e6;
+            Complex s11 = Complex(0.05 + 0.15 * detune, 0.12 * detune) / (1.0 + std::abs(detune));
+            Complex s21 = Complex(0.85, -0.1);
+            ch2Demo.freqHz.push_back(f);
+            ch2Demo.s11Raw.push_back(s11);
+            ch2Demo.s21Raw.push_back(s21);
+        }
+        ch2Demo.s11Cal = ch2Demo.s11Raw;
+        ch2Demo.s21Cal = ch2Demo.s21Raw;
+        ch2Demo.s11 = ch2Demo.s11Raw;
+        ch2Demo.s21 = ch2Demo.s21Raw;
+        activeCore().currentSweep = std::move(ch2Demo);
+        recomputeAndRefreshViews(true);
+        vnaPlot_->setMarkerX(0, 435.0);
+        activeCh().vnaMarkers.markers = vnaPlot_->markers();
+
+        // Exercise Overlay (Active Span), Overlay (Full Span), and Split Grid in both Linear and Log X
+        for (bool logXMode : {false, true}) {
+            activeCh().vnaLogX = logXMode;
+            chkVnaLogX_->SetValue(logXMode);
+            for (MultiChViewMode mode : {
+                     MultiChViewMode::Single,
+                     MultiChViewMode::OverlayActiveSpan,
+                     MultiChViewMode::OverlayFullSpan,
+                     MultiChViewMode::SplitGrid}) {
+                multiChViewMode_ = mode;
+                chViewChoice_->SetSelection(static_cast<int>(mode));
+                updateVnaPlots();
+                vnaPlot_->renderToDC(dc, 900, 560);
+                smithPlot_->renderToDC(dc, 560, 560);
+                if (mode == MultiChViewMode::SplitGrid) {
+                    splitChPlots_[0]->setMarkerX(1, 50.0);
+                    splitChPlots_[1]->setMarkerX(0, 435.0);
+                    splitChPlots_[0]->renderToDC(dc, 900, 280);
+                    splitChPlots_[1]->renderToDC(dc, 900, 280);
+                    // Verify marker saved from SplitGrid plot on channel switch
+                    switchActiveChannel(0);
+                    switchActiveChannel(1);
+                    if (std::abs(channels_[1].vnaMarkers.markers[0].x - 435.0) > 1e-6) {
+                        multiChOk = false;
+                    }
+                }
+            }
+        }
+        // Exercise Impedance tab Linear X vs Log X toggle and SweepSpacing per-channel persistence
+        activeCh().impLogX = false;
+        chkImpLogX_->SetValue(false);
+        updateImpedanceViews();
+        impPlot_->renderToDC(dc, 900, 560);
+        activeCh().impLogX = true;
+        chkImpLogX_->SetValue(true);
+        updateImpedanceViews();
+        impPlot_->renderToDC(dc, 900, 560);
+
+        activeCore().sweepSpacing = SweepSpacing::Log;
+        sweepSpacingChoice_->SetSelection(1);
+        updateChannelUiIndicators();
+        switchActiveChannel(0);
+        if (channels_[0].core.sweepSpacing != SweepSpacing::Linear ||
+            channels_[1].core.sweepSpacing != SweepSpacing::Log ||
+            channels_[0].vnaLogX != false ||
+            channels_[1].vnaLogX != true) {
+            multiChOk = false;
+        }
+        switchActiveChannel(1);
+
+        // Switch back to Ch1 and verify Ch1's original 101-pt sweep and Ch2's 51-pt sweep remained independent
+        multiChViewMode_ = MultiChViewMode::Single;
+        chViewChoice_->SetSelection(0);
+        switchActiveChannel(0);
+        if (activeChannel_ != 0 ||
+            channels_[0].core.currentSweep.size() != 101 ||
+            channels_[1].core.currentSweep.size() != 51 ||
+            std::abs(channels_[1].core.startMHz - 430.0) > 1e-6) {
+            multiChOk = false;
+        }
+        // Isolated Save/Recall State round-trip verification (Full, CalibrationOnly, SettingsOnly; never touches %APPDATA%)
+        {
+            const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "nanolite_smoke_state_test";
+            std::error_code ec;
+            std::filesystem::remove_all(tmpDir, ec);
+            std::filesystem::create_directories(tmpDir, ec);
+            const std::string fullPath = (tmpDir / "full.vnas.json").u8string();
+            const std::string calPath = (tmpDir / "cal.vnacal.json").u8string();
+
+            // Populate a calibrated Ch1 + customized Ch2 state
+            switchActiveChannel(0);
+            SweepData calO = channels_[0].core.currentSweep;
+            SweepData calS = channels_[0].core.currentSweep;
+            SweepData calL = channels_[0].core.currentSweep;
+            for (size_t i = 0; i < calO.size(); ++i) {
+                calO.s11Raw[i] = Complex(1.0, 0.0);
+                calS.s11Raw[i] = Complex(-1.0, 0.0);
+                calL.s11Raw[i] = Complex(0.0, 0.0);
+            }
+            channels_[0].core.calData.setStandard('O', calO);
+            channels_[0].core.calData.setStandard('S', calS);
+            channels_[0].core.calData.setStandard('L', calL);
+            channels_[0].core.calData.portExtensionPs = 12.5;
+            channels_[0].core.sweepSpacing = SweepSpacing::Log;
+            channels_[0].vnaLogX = true;
+            channels_[1].core.z0Ohm = 75.0;
+            channels_[1].impLogX = false;
+            loadChannelToUi(0);
+
+            AppSetupState savedFull = captureAppSetupState(true, false);
+            std::string stErr;
+            if (!saveAppSetupState(fullPath, savedFull, StateScope::Full, stErr, false) ||
+                !saveAppSetupState(calPath, savedFull, StateScope::CalibrationOnly, stErr, false)) {
+                multiChOk = false;
+            }
+
+            // Reset all to defaults, then recall full state (settings + calibration)
+            AppSetupState blank = AppSetupState::makeDefault();
+            if (!applyAppSetupState(blank, StateLoadMode::Full, false, stErr)) {
+                multiChOk = false;
+            }
+            if (channels_[0].core.calData.canApply1Port() || channels_[0].core.sweepSpacing != SweepSpacing::Linear) {
+                multiChOk = false;
+            }
+
+            AppSetupState loadedFull;
+            if (!loadAppSetupState(fullPath, loadedFull, stErr) ||
+                !applyAppSetupState(loadedFull, StateLoadMode::Auto, false, stErr)) {
+                multiChOk = false;
+            }
+            if (!channels_[0].core.calData.canApply1Port() ||
+                std::abs(channels_[0].core.calData.portExtensionPs - 12.5) > 1e-6 ||
+                channels_[0].core.sweepSpacing != SweepSpacing::Log ||
+                !channels_[0].vnaLogX ||
+                std::abs(channels_[1].core.startMHz - 430.0) > 1e-6 ||
+                std::abs(channels_[1].core.z0Ohm - 75.0) > 1e-6 ||
+                channels_[1].impLogX) {
+                multiChOk = false;
+            }
+
+            // Test CalibrationOnly recall: change VNA format & clear Ch1 cal -> recall cal only -> cal restored & format preserved
+            channels_[0].vnaFormatIdx = 4;  // VSWR
+            vnaFormatChoice_->SetSelection(4);
+            channels_[0].core.calData.clear();
+            AppSetupState loadedCal;
+            if (!loadAppSetupState(calPath, loadedCal, stErr) ||
+                !applyAppSetupState(loadedCal, StateLoadMode::CalibrationOnly, false, stErr)) {
+                multiChOk = false;
+            }
+            if (!channels_[0].core.calData.canApply1Port() ||
+                std::abs(channels_[0].core.calData.portExtensionPs - 12.5) > 1e-6 ||
+                channels_[0].vnaFormatIdx != 4) {
+                multiChOk = false;
+            }
+
+            // Restore Ch1/Ch2 back to clean state for remaining checks
+            channels_[0].core.calData.clear();
+            channels_[0].core.calData.portExtensionPs = 0.0;
+            channels_[0].core.sweepSpacing = SweepSpacing::Linear;
+            channels_[0].vnaLogX = false;
+            channels_[0].vnaFormatIdx = 0;
+            channels_[1].core.z0Ohm = 50.0;
+            channels_[1].impLogX = true;
+            loadChannelToUi(0);
+            std::filesystem::remove_all(tmpDir, ec);
+        }
+
+        // Reset Ch2 and verify SplitGrid marker cleanup
+        switchActiveChannel(1);
+        resetActiveChannel(false);
+        if (!channels_[1].core.currentSweep.empty() ||
+            channels_[1].vnaMarkers.markers[0].active) {
+            multiChOk = false;
+        }
+        switchActiveChannel(0);
+        channels_[0].vnaMarkers.markers[1].active = false;
+        vnaPlot_->setMarkersState(channels_[0].vnaMarkers.markers, 0);
+        updateChannelUiIndicators();
+        updateVnaPlots();
+    }
+
+    dc.SelectObject(wxNullBitmap);
 
     bool dlgOk = false;
     {
         CalDialogCallbacks cbs;
         cbs.isDeviceConnected = [this]() { return device_.isConnected(); };
-        cbs.getCurrentSweep = [this]() -> const SweepData& { return currentSweep_; };
-        cbs.getRefZ0 = [this]() { return z0_; };
-        CalKitTrlDialog dlg(this, calData_, std::move(cbs));
+        cbs.getCurrentSweep = [this]() -> const SweepData& { return activeCore().currentSweep; };
+        cbs.getRefZ0 = [this]() { return activeCore().z0Ohm; };
+        CalKitTrlDialog dlg(this, activeCore().calData, std::move(cbs));
         dlgOk = dlg.verifyForTest();
     }
     bool manualOk = false;
@@ -2478,6 +4459,7 @@ bool MainFrame::verifyOffscreenRenderForTest() {
 
     bool ok = bmp.IsOk() &&
               GetIcons().IsOk() &&
+              multiChOk &&
               dlgOk &&
               manualOk &&
               narrowRect.width >= 40 &&
@@ -2487,11 +4469,11 @@ bool MainFrame::verifyOffscreenRenderForTest() {
               vnaPlot_->lastPlotRect().width >= 40 &&
               impPlot_->lastPlotRect().width >= 40 &&
               tdrPlot_->lastPlotRect().width >= 40 &&
-              currentImp_.size() == currentSweep_.size() &&
-              dataTable_->GetItemCount() == static_cast<int>(currentSweep_.size()) &&
+              activeCh().currentImp.size() == activeCore().currentSweep.size() &&
+              dataTable_->GetItemCount() == static_cast<int>(activeCore().currentSweep.size()) &&
               verifyLeftPaneLayoutForTest();
 
-    gateCfg_ = origGate;
+    activeCore().gateCfg = origGate;
     syncGateControlsFromConfig();
     recomputeAndRefreshViews(true);
     return ok;

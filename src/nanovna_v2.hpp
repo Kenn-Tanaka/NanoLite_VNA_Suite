@@ -41,6 +41,23 @@ struct NanoVnaDeviceInfo {
 
 uint8_t ifbwHzToV2Reg40(int ifbwHz);
 
+struct SweepSegmentPlan {
+    double startHz = 0.0;
+    double stopHz = 0.0;
+    double stepHz = 0.0;
+    int points = 0;
+};
+
+// Build hardware-safe linear sweep segments for either Linear or Pseudo-Log spacing.
+// Pseudo-Log uses piecewise-linear geometric sub-bands (~3/decade, auto-throttled for small point counts)
+// and guarantees >= 2 points per segment, zero duplicate boundary points, and strict monotonicity.
+std::vector<SweepSegmentPlan> buildSweepSegments(
+    double startHz,
+    double stopHz,
+    int totalPoints,
+    SweepSpacing spacing,
+    int segLimit);
+
 class V2FifoSegmentAccumulator {
 public:
     V2FifoSegmentAccumulator(int points, int averages, int maxResets = 2);
@@ -121,7 +138,8 @@ public:
         SweepData& outSweep,
         std::string& err,
         const std::atomic<bool>* cancelFlag = nullptr,
-        const std::function<void(int done, int total)>& progressCb = nullptr);
+        const std::function<void(int done, int total)>& progressCb = nullptr,
+        SweepSpacing spacing = SweepSpacing::Linear);
 
     bool setIfbwHz(int ifbwHz, std::string& err);
     void exitUsbDataMode();

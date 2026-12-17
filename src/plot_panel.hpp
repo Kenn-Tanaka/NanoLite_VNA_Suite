@@ -38,9 +38,14 @@ struct PlotConfig {
     bool logX = false;
     bool logY1 = false;
     bool hasY2 = false;
+    bool autoX = true;
+    double xMinFixed = 0.0;
+    double xMaxFixed = 100.0;
     bool autoY1 = true;
     bool autoY2 = true;
     bool y1PreferFixed = false;
+    bool activeBorder = false;
+    wxColour activeBorderColor{0, 114, 189};
     double y1Min = -80.0;
     double y1Max = 10.0;
     double y2Min = -180.0;
@@ -65,6 +70,8 @@ public:
     void setMarkerX(int idx, double x);
     double markerX(int idx) const;
     int activeMarkerIndex() const { return activeMarker_; }
+    const std::vector<PlotMarker>& markers() const { return markers_; }
+    void setMarkersState(const std::vector<PlotMarker>& markers, int activeIdx);
     void clearMarkers();
 
     double lastY1Min() const { return y1Min_; }
@@ -81,6 +88,9 @@ public:
         std::function<void(double xStart, double xStop)> onFinished) {
         onBandChanging_ = std::move(onChanging);
         onBandFinished_ = std::move(onFinished);
+    }
+    void setActivatedCallback(std::function<void()> cb) {
+        onActivated_ = std::move(cb);
     }
 
     bool savePng(const wxString& path);
@@ -125,8 +135,15 @@ private:
     std::function<void(int, double)> onMarkerChanged_;
     std::function<void(double, double)> onBandChanging_;
     std::function<void(double, double)> onBandFinished_;
+    std::function<void()> onActivated_;
 
     wxDECLARE_EVENT_TABLE();
+};
+
+struct SmithOverlayTrace {
+    wxString name;
+    std::vector<Complex> s11;
+    wxColour color{13, 148, 136};
 };
 
 class SmithChartPanel : public wxPanel {
@@ -134,12 +151,14 @@ public:
     explicit SmithChartPanel(wxWindow* parent, wxWindowID id = wxID_ANY);
 
     void setTitle(const wxString& title);
+    void setActiveTraceLabel(const wxString& label);
     void setData(
         const std::vector<double>& freqHz,
         const std::vector<Complex>& s11,
         const std::vector<Complex>& refS11,
         bool showRef,
         double z0);
+    void setOverlayTraces(std::vector<SmithOverlayTrace> overlays);
     void setMarkerIndex(int idx);
     int markerIndex() const { return markerIdx_; }
     void setMarkerCallback(std::function<void(int idx)> cb) { onMarkerChanged_ = std::move(cb); }
@@ -159,6 +178,8 @@ private:
     std::vector<double> freqHz_;
     std::vector<Complex> s11_;
     std::vector<Complex> refS11_;
+    std::vector<SmithOverlayTrace> overlays_;
+    wxString activeLegendName_;
     bool showRef_ = false;
     double z0_ = 50.0;
     int markerIdx_ = -1;

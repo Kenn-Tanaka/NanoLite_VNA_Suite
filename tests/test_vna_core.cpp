@@ -1,3 +1,4 @@
+#include "app_version.hpp"
 #include "axis_format.hpp"
 #include "json_mini.hpp"
 #include "manual_render.hpp"
@@ -5,6 +6,7 @@
 #include "nanovna_v2.hpp"
 #include "serial_win32.hpp"
 #include "vna_math.hpp"
+#include "vna_state.hpp"
 
 #include <array>
 #include <chrono>
@@ -865,14 +867,32 @@ void testJsonAndMcpServer() {
     if (initRes.find("serverInfo")->find("name")->asString() != "nanolite-vna-mcp") {
         throw std::runtime_error("Unexpected MCP serverInfo.name");
     }
+    if (initRes.find("serverInfo")->find("version")->asString() != kAppVersion) {
+        throw std::runtime_error("Unexpected MCP serverInfo.version: " +
+                                 initRes.find("serverInfo")->find("version")->asString());
+    }
+    {
+        const std::string ver(kAppVersion);
+        const std::string disp(kAppVersionDisplay);
+        const size_t dot = ver.find('.');
+        if (dot != 8 || ver.size() < 10 || disp != ("Ver. " + ver)) {
+            throw std::runtime_error("Invalid CalVer format in app_version.hpp: " + disp);
+        }
+        for (size_t i = 0; i < ver.size(); ++i) {
+            if (i == dot) continue;
+            if (!std::isdigit(static_cast<unsigned char>(ver[i]))) {
+                throw std::runtime_error("Non-digit character in CalVer string: " + ver);
+            }
+        }
+    }
     if (srv.handleJsonRpcLine(R"({"jsonrpc":"2.0","method":"notifications/initialized"})").has_value()) {
         throw std::runtime_error("Notification must not produce a response");
     }
     expectOk(R"({"jsonrpc":"2.0","id":2,"method":"ping"})");
 
     JsonValue toolsRes = expectOk(R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})");
-    if (toolsRes.find("tools")->asArray().size() != 19) {
-        throw std::runtime_error("Expected 19 MCP tools");
+    if (toolsRes.find("tools")->asArray().size() != 22) {
+        throw std::runtime_error("Expected 22 MCP tools");
     }
 
     // Prepare synthetic Touchstone S2P in UTF-8 directory and exercise offline MCP analysis pipeline
@@ -997,6 +1017,228 @@ void testJsonAndMcpServer() {
         }
     }
 
+    // 3. Multi-channel MCP verification (Ch1..Ch4 isolation, copy_from, backward-compatible get_trace, bounds check)
+    {
+        const std::string s2pCh2Path = (utf8Dir / std::filesystem::u8path("dut_ch2_uhf.s2p")).u8string();
+        SweepData sw2;
+        for (int i = 0; i <= 50; ++i) {
+            double f = 430e6 + (10e6 * i) / 50.0;
+            sw2.freqHz.push_back(f);
+            sw2.s11Raw.emplace_back(0.1, -0.05);
+            sw2.s21Raw.emplace_back(0.8, 0.1);
+        }
+        sw2.s11 = sw2.s11Raw;
+        sw2.s21 = sw2.s21Raw;
+        if (!exportTouchstoneS2P(s2pCh2Path, sw2, 75.0, err)) {
+            throw std::runtime_error("MCP Ch2 exportTouchstoneS2P failed: " + err);
+        }
+
+        // Import into Ch2 explicitly while Ch1 remains active
+        JsonValue imp2Args = JsonValue::makeObject();
+        imp2Args.set("channel", 2);
+        imp2Args.set("path", s2pCh2Path);
+        JsonValue imp2Res = callTool(16, "import_touchstone", std::move(imp2Args));
+        if (imp2Res.find("channel")->asInt() != 2 || imp2Res.find("points")->asInt() != 51) {
+            throw std::runtime_error("MCP Ch2 import_touchstone mismatch");
+        }
+
+        // Default get_status still inspects active Ch1 (101 pts, 50 Ohm, 85032F) and includes 4-channel overview
+        JsonValue st1 = callTool(17, "get_status", JsonValue::makeObject());
+        if (st1.find("active_channel")->asInt() != 1 ||
+            st1.find("sweep_points")->asInt() != 101 ||
+            st1.find("channels")->asArray().size() != 4 ||
+            st1.find("channels")->asArray()[1].find("sweep_points")->asInt() != 51) {
+            throw std::runtime_error("MCP get_status Ch1 / channels overview mismatch");
+        }
+
+        // Explicit channel=2 get_status inspects Ch2 (51 pts, 75 Ohm, Ideal kit)
+        JsonValue st2Args = JsonValue::makeObject();
+        st2Args.set("channel", 2);
+        JsonValue st2 = callTool(18, "get_status", std::move(st2Args));
+        if (st2.find("channel")->asInt() != 2 ||
+            st2.find("sweep_points")->asInt() != 51 ||
+            !near(st2.find("z0_ohm")->asDouble(), 75.0, 1e-6) ||
+            !st2.find("calibration")->find("cal_kit_all_ideal")->asBool()) {
+            throw std::runtime_error("MCP get_status Ch2 isolation mismatch");
+        }
+
+        // get_trace with vna_channel=2 + channel="s21", and numeric channel=2 + s_param="s11"
+        JsonValue tr2a = JsonValue::makeObject();
+        tr2a.set("vna_channel", 2);
+        tr2a.set("channel", "s21");
+        tr2a.set("format", "log_mag");
+        JsonValue tr2aRes = callTool(19, "get_trace", std::move(tr2a));
+        if (tr2aRes.find("vna_channel")->asInt() != 2 ||
+            tr2aRes.find("channel")->asString() != "s21" ||
+            tr2aRes.find("total_points")->asInt() != 51) {
+            throw std::runtime_error("MCP get_trace vna_channel=2 mismatch");
+        }
+
+        JsonValue tr2b = JsonValue::makeObject();
+        tr2b.set("channel", 2);
+        tr2b.set("s_param", "s11");
+        tr2b.set("format", "vswr");
+        JsonValue tr2bRes = callTool(20, "get_trace", std::move(tr2b));
+        if (tr2bRes.find("vna_channel")->asInt() != 2 ||
+            tr2bRes.find("channel")->asString() != "s11" ||
+            tr2bRes.find("total_points")->asInt() != 51) {
+            throw std::runtime_error("MCP get_trace numeric channel=2 mismatch");
+        }
+
+        // Copy Ch1 -> Ch3 WITH calibration (copies 85032F kit), and Ch1 -> Ch4 WITHOUT calibration (resets to Ideal)
+        JsonValue cp3 = JsonValue::makeObject();
+        cp3.set("channel", 3);
+        cp3.set("copy_from", 1);
+        cp3.set("include_calibration", true);
+        callTool(21, "configure_channel", std::move(cp3));
+
+        JsonValue cp4 = JsonValue::makeObject();
+        cp4.set("channel", 4);
+        cp4.set("copy_from", 1);
+        cp4.set("include_calibration", false);
+        JsonValue cp4Res = callTool(22, "configure_channel", std::move(cp4));
+        const auto& chArr = cp4Res.find("channels")->asArray();
+        if (chArr[2].find("cal_kit_name")->asString().find("85032F") == std::string::npos ||
+            chArr[3].find("cal_kit_name")->asString().find("85032F") != std::string::npos ||
+            !chArr[2].find("time_gate_enabled")->asBool() ||
+            !chArr[3].find("time_gate_enabled")->asBool()) {
+            throw std::runtime_error("MCP configure_channel copy_from include_calibration mismatch");
+        }
+
+        // Select Ch2 as active, then reset Ch2 while keeping Ch1 intact
+        JsonValue sel2 = JsonValue::makeObject();
+        sel2.set("channel", 2);
+        JsonValue sel2Res = callTool(23, "configure_channel", std::move(sel2));
+        if (sel2Res.find("active_channel")->asInt() != 2) {
+            throw std::runtime_error("MCP configure_channel active selection failed");
+        }
+
+        JsonValue rst2 = JsonValue::makeObject();
+        rst2.set("channel", 2);
+        rst2.set("reset", true);
+        JsonValue rst2Res = callTool(24, "configure_channel", std::move(rst2));
+        if (rst2Res.find("channels")->asArray()[1].find("sweep_points")->asInt() != 0 ||
+            rst2Res.find("channels")->asArray()[0].find("sweep_points")->asInt() != 101) {
+            throw std::runtime_error("MCP configure_channel reset isolation failed");
+        }
+
+        // Out-of-range channel (channel=5) must return isError=true
+        auto badChOpt = srv.handleJsonRpcLine(
+            R"({"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"get_status","arguments":{"channel":5}}})");
+        JsonValue badChResp;
+        if (!badChOpt || !parseJson(*badChOpt, badChResp, err) ||
+            !badChResp.find("result")->find("isError")->asBool()) {
+            throw std::runtime_error("Expected isError=true for out-of-range channel=5");
+        }
+
+        // Sweep spacing ('linear' / 'log') per-channel config, copy_from, reset, and invalid error check
+        JsonValue spLog = JsonValue::makeObject();
+        spLog.set("channel", 3);
+        spLog.set("spacing", "log");
+        JsonValue spLogRes = callTool(26, "configure_channel", std::move(spLog));
+        if (spLogRes.find("active_channel")->asInt() != 2 ||
+            spLogRes.find("channels")->asArray()[2].find("sweep_spacing")->asString() != "log" ||
+            spLogRes.find("channels")->asArray()[0].find("sweep_spacing")->asString() != "linear") {
+            throw std::runtime_error("MCP configure_channel spacing='log' persistence/active mismatch");
+        }
+        JsonValue st3Args = JsonValue::makeObject();
+        st3Args.set("channel", 3);
+        JsonValue st3 = callTool(27, "get_status", std::move(st3Args));
+        if (st3.find("sweep_spacing")->asString() != "log") {
+            throw std::runtime_error("MCP get_status sweep_spacing mismatch");
+        }
+        JsonValue cpLog = JsonValue::makeObject();
+        cpLog.set("channel", 4);
+        cpLog.set("copy_from", 3);
+        JsonValue cpLogRes = callTool(28, "configure_channel", std::move(cpLog));
+        if (cpLogRes.find("channels")->asArray()[3].find("sweep_spacing")->asString() != "log") {
+            throw std::runtime_error("MCP configure_channel copy_from did not copy sweep_spacing");
+        }
+        JsonValue rst3 = JsonValue::makeObject();
+        rst3.set("channel", 3);
+        rst3.set("reset", true);
+        JsonValue rst3Res = callTool(29, "configure_channel", std::move(rst3));
+        if (rst3Res.find("channels")->asArray()[2].find("sweep_spacing")->asString() != "linear") {
+            throw std::runtime_error("MCP configure_channel reset did not restore linear sweep_spacing");
+        }
+        auto badSpOpt = srv.handleJsonRpcLine(
+            R"({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"configure_channel","arguments":{"channel":1,"spacing":"cubic"}}})");
+        JsonValue badSpResp;
+        if (!badSpOpt || !parseJson(*badSpOpt, badSpResp, err) ||
+            !badSpResp.find("result")->find("isError")->asBool()) {
+            throw std::runtime_error("Expected isError=true for invalid spacing='cubic'");
+        }
+
+        // MCP save_state / load_state (full + calibration_only) across a fresh server instance
+        const std::string mcpFullPath = (utf8Dir / std::filesystem::u8path("mcp_full.vnas.json")).u8string();
+        const std::string mcpCalPath = (utf8Dir / std::filesystem::u8path("mcp_cal.vnacal.json")).u8string();
+        {
+            JsonValue svFull = JsonValue::makeObject();
+            svFull.set("path", mcpFullPath);
+            svFull.set("scope", "full");
+            JsonValue svRes = callTool(31, "save_state", std::move(svFull));
+            if (svRes.find("scope")->asString() != "full") {
+                throw std::runtime_error("MCP save_state full scope mismatch");
+            }
+            JsonValue svCal = JsonValue::makeObject();
+            svCal.set("path", mcpCalPath);
+            svCal.set("scope", "calibration_only");
+            callTool(32, "save_state", std::move(svCal));
+        }
+        {
+            McpServer srv2;
+            auto callTool2 = [&](int id, const std::string& toolName, JsonValue args) -> JsonValue {
+                JsonValue req = JsonValue::makeObject();
+                req.set("jsonrpc", "2.0");
+                req.set("id", id);
+                req.set("method", "tools/call");
+                JsonValue p = JsonValue::makeObject();
+                p.set("name", toolName);
+                p.set("arguments", std::move(args));
+                req.set("params", std::move(p));
+                auto rOpt = srv2.handleJsonRpcLine(serializeJson(req));
+                JsonValue r;
+                if (!rOpt || !parseJson(*rOpt, r, err) || !r.has("result") || r.find("result")->find("isError")->asBool()) {
+                    throw std::runtime_error("Fresh MCP server call failed: " + toolName);
+                }
+                JsonValue payload;
+                if (!parseJson(r.find("result")->find("content")->asArray()[0].find("text")->asString(), payload, err)) {
+                    throw std::runtime_error("Fresh MCP server payload invalid");
+                }
+                return payload;
+            };
+
+            JsonValue ldFull = JsonValue::makeObject();
+            ldFull.set("path", mcpFullPath);
+            JsonValue ldRes = callTool2(1, "load_state", std::move(ldFull));
+            const auto& arr2 = ldRes.find("channels")->asArray();
+            if (!ldRes.find("applied_settings")->asBool() ||
+                !ldRes.find("applied_calibration")->asBool() ||
+                arr2[0].find("cal_kit_name")->asString().find("85032F") == std::string::npos ||
+                arr2[3].find("sweep_spacing")->asString() != "log") {
+                throw std::runtime_error("MCP load_state full restoration mismatch");
+            }
+
+            // Change Ch4 spacing to linear, then load calibration_only -> spacing must remain linear while Ch1 keeps 85032F
+            JsonValue ch4Lin = JsonValue::makeObject();
+            ch4Lin.set("channel", 4);
+            ch4Lin.set("spacing", "linear");
+            callTool2(2, "configure_channel", std::move(ch4Lin));
+
+            JsonValue ldCal = JsonValue::makeObject();
+            ldCal.set("path", mcpCalPath);
+            ldCal.set("mode", "calibration_only");
+            JsonValue ldCalRes = callTool2(3, "load_state", std::move(ldCal));
+            const auto& arr3 = ldCalRes.find("channels")->asArray();
+            if (ldCalRes.find("applied_settings")->asBool() ||
+                !ldCalRes.find("applied_calibration")->asBool() ||
+                arr3[0].find("cal_kit_name")->asString().find("85032F") == std::string::npos ||
+                arr3[3].find("sweep_spacing")->asString() != "linear") {
+                throw std::runtime_error("MCP load_state calibration_only isolation mismatch");
+            }
+        }
+    }
+
     auto unknownRespOpt = srv.handleJsonRpcLine(R"({"jsonrpc":"2.0","id":12,"method":"unknown/method"})");
     JsonValue unknownResp;
     if (!unknownRespOpt || !parseJson(*unknownRespOpt, unknownResp, err) || !unknownResp.has("error")) {
@@ -1011,7 +1253,7 @@ void testJsonAndMcpServer() {
     }
 
     std::filesystem::remove_all(utf8Dir);
-    std::cout << "[PASS] JSON parser & MCP server (19 tools, CalKit/TRL/Touchstone/LCR/TDR/Gate/Export)\n";
+    std::cout << "[PASS] JSON parser & MCP server (22 tools, 4-channel state, State Save/Recall, CalKit/TRL/Touchstone/LCR/TDR/Gate/Export)\n";
 }
 
 void testCalKitDataBasedAndTrl() {
@@ -1563,7 +1805,458 @@ void testAxisFormatting() {
         }
     }
 
+    // 9. Narrow-span Log-X tick fallback & marker precision (e.g. UHF/crystal narrow sweeps in Log X)
+    for (auto [lo, hi] : std::vector<std::pair<double, double>>{{430.0, 430.5}, {433.0, 433.2}, {10.0, 10.01}}) {
+        auto ticks = generateLogAxisTicks(lo, hi);
+        if (ticks.size() < 3) {
+            throw std::runtime_error("Narrow-span log ticks returned too few ticks");
+        }
+        std::vector<std::string> seen;
+        for (const auto& t : ticks) {
+            if (t.value < lo - 1e-6 || t.value > hi + 1e-6) {
+                throw std::runtime_error("Narrow-span log tick outside [lo, hi]");
+            }
+            if (t.label.empty()) continue;
+            if (std::find(seen.begin(), seen.end(), t.label) != seen.end()) {
+                throw std::runtime_error("Duplicate narrow-span log tick label: " + t.label);
+            }
+            seen.push_back(t.label);
+        }
+        if (seen.size() < 3) {
+            throw std::runtime_error("Narrow-span log ticks produced too few distinct labels");
+        }
+    }
+    {
+        std::string mUhf = formatMarkerValue(433.125, true, 0.2, false);
+        if (mUhf != "433.125") {
+            throw std::runtime_error("Narrow-span Log X marker precision lost: " + mUhf);
+        }
+        std::string mGHz = formatMarkerValue(1433.125, true, 0.2, false);
+        if (mGHz != "1433.125") {
+            throw std::runtime_error("Narrow-span GHz Log X marker precision lost: " + mGHz);
+        }
+        std::string mWide = formatMarkerValue(250.4, true, 300.0, false);
+        if (mWide != "250.4") {
+            throw std::runtime_error("Wide-span Log X marker changed unexpectedly: " + mWide);
+        }
+    }
+
     std::cout << "[PASS] Axis tick generation, zero-snap & formatting (dB/Impedance/TDR/Log/Marker)\n";
+}
+
+void testPseudoLogSweepAndAnalysis() {
+    auto expandV2Quantized = [](const std::vector<SweepSegmentPlan>& plans, int expectedTotal, int segLimit) {
+        std::vector<double> freqs;
+        int sumPts = 0;
+        for (const auto& seg : plans) {
+            if (seg.points < 2 || seg.points > segLimit) {
+                throw std::runtime_error("Segment points out of [2, segLimit]: " + std::to_string(seg.points));
+            }
+            const uint64_t s0 = static_cast<uint64_t>(std::llround(seg.startHz));
+            const uint64_t st = static_cast<uint64_t>(std::llround(seg.stepHz));
+            for (int i = 0; i < seg.points; ++i) {
+                double f = static_cast<double>(s0 + static_cast<uint64_t>(i) * st);
+                if (!freqs.empty() && f <= freqs.back()) {
+                    throw std::runtime_error("Non-monotonic or duplicate quantized frequency at " +
+                                             std::to_string(f) + " after " + std::to_string(freqs.back()));
+                }
+                freqs.push_back(f);
+            }
+            sumPts += seg.points;
+        }
+        if (sumPts != expectedTotal || static_cast<int>(freqs.size()) != expectedTotal) {
+            throw std::runtime_error("Total segment points mismatch");
+        }
+        return freqs;
+    };
+
+    // 1. Linear segLimit+1 boundary (102 pts with segLimit=101 must split as 100 + 2, never 101 + 1)
+    {
+        auto plans = buildSweepSegments(1e6, 150e6, 102, SweepSpacing::Linear, 101);
+        if (plans.size() != 2 || plans[0].points != 100 || plans[1].points != 2) {
+            throw std::runtime_error("Linear segLimit+1 safe chunking failed");
+        }
+        auto freqs = expandV2Quantized(plans, 102, 101);
+        if (!near(freqs.front(), 1e6, 1.0) || !near(freqs.back(), 150e6, 100.0)) {
+            throw std::runtime_error("Linear chunked endpoints mismatch");
+        }
+    }
+
+    // 2. Wideband 3 sub-bands/decade: 50 kHz - 300 MHz (201 pts -> 11 sub-bands, 2nd pt < 55 kHz)
+    std::vector<double> logFreqs300;
+    {
+        auto plans = buildSweepSegments(50e3, 300e6, 201, SweepSpacing::Log, 201);
+        if (plans.size() != 11) {
+            throw std::runtime_error("Expected 11 sub-bands for 50 kHz - 300 MHz (201 pts), got " +
+                                     std::to_string(plans.size()));
+        }
+        logFreqs300 = expandV2Quantized(plans, 201, 201);
+        if (!near(logFreqs300.front(), 50e3, 1.0) || !near(logFreqs300.back(), 300e6, 1.0)) {
+            throw std::runtime_error("Pseudo-log 50 kHz - 300 MHz endpoints mismatch");
+        }
+        if (logFreqs300[1] >= 55e3) {
+            throw std::runtime_error("Pseudo-log 2nd frequency not dense at low end: " +
+                                     std::to_string(logFreqs300[1]));
+        }
+    }
+
+    // 3. Wideband 5.1 decades (50 kHz - 6.3 GHz): 201 pts -> 15 sub-bands; 101 pts -> 12; 51 pts -> 6 (auto-throttle)
+    {
+        auto p201 = buildSweepSegments(50e3, 6.3e9, 201, SweepSpacing::Log, 201);
+        if (p201.size() != 15) {
+            throw std::runtime_error("Expected 15 sub-bands for 50 kHz - 6.3 GHz (201 pts), got " +
+                                     std::to_string(p201.size()));
+        }
+        auto f201 = expandV2Quantized(p201, 201, 201);
+        if (!near(f201.front(), 50e3, 1.0) || !near(f201.back(), 6.3e9, 1.0)) {
+            throw std::runtime_error("Pseudo-log 6.3 GHz endpoints mismatch");
+        }
+
+        auto p101 = buildSweepSegments(50e3, 6.3e9, 101, SweepSpacing::Log, 201);
+        if (p101.size() != 12) {
+            throw std::runtime_error("Expected 12 auto-throttled sub-bands for 101 pts, got " +
+                                     std::to_string(p101.size()));
+        }
+        expandV2Quantized(p101, 101, 201);
+
+        auto p51 = buildSweepSegments(50e3, 6.3e9, 51, SweepSpacing::Log, 201);
+        if (p51.size() != 6) {
+            throw std::runtime_error("Expected 6 auto-throttled sub-bands for 51 pts, got " +
+                                     std::to_string(p51.size()));
+        }
+        expandV2Quantized(p51, 51, 201);
+    }
+
+    // 4. Narrowband & very-small-point fallbacks
+    {
+        auto pNarrow = buildSweepSegments(100e6, 150e6, 201, SweepSpacing::Log, 201);
+        if (pNarrow.size() != 1 || pNarrow[0].points != 201) {
+            throw std::runtime_error("Expected linear fallback for Stop/Start == 1.5");
+        }
+        auto p4 = buildSweepSegments(50e3, 300e6, 4, SweepSpacing::Log, 201);
+        if (p4.size() != 1 || p4[0].points != 4) {
+            throw std::runtime_error("Expected linear fallback for 4 points");
+        }
+        auto p5 = buildSweepSegments(50e3, 300e6, 5, SweepSpacing::Log, 201);
+        if (p5.size() != 2) {
+            throw std::runtime_error("Expected 2 sub-bands for 5 points");
+        }
+        expandV2Quantized(p5, 5, 201);
+    }
+
+    // 5. High-point integer-Hz quantization stress test (50 kHz - 500 kHz, 4001 pts, segLimit=201 & 101)
+    for (int segLim : {201, 101}) {
+        auto plans = buildSweepSegments(50e3, 500e3, 4001, SweepSpacing::Log, segLim);
+        auto freqs = expandV2Quantized(plans, 4001, segLim);
+        if (!near(freqs.front(), 50e3, 1.0) || freqs.back() > 501e3 || freqs.back() < 498e3) {
+            throw std::runtime_error("High-point integer-Hz quantized endpoints out of tolerance");
+        }
+    }
+
+    // 6. End-to-end RF analysis on pseudo-log grid: Low-freq SRF, Group Delay, SOLT & TDR/Gate
+    {
+        // Series RLC: R = 2 Ohm, L = 100 uH, C = 1 nF -> SRF = 1 / (2*pi*sqrt(100uH*1nF)) = 503.29 kHz
+        // (Completely invisible to a linear 50 kHz - 300 MHz 201-pt sweep whose 2nd point is 1.55 MHz!)
+        SweepData sw;
+        sw.freqHz = logFreqs300;
+        const double tau = 5.0e-9;  // 5 ns delay line for S21 Group Delay
+        for (double f : sw.freqHz) {
+            const double w = 2.0 * kPi * f;
+            const Complex z(2.0, w * 100e-6 - 1.0 / (w * 1e-9));
+            const Complex s11 = (z - 50.0) / (z + 50.0);
+            const Complex s21 = std::polar(0.95, -w * tau);
+            sw.s11Raw.push_back(s11);
+            sw.s21Raw.push_back(s21);
+        }
+        sw.s11Cal = sw.s11Raw;
+        sw.s21Cal = sw.s21Raw;
+        sw.s11 = sw.s11Raw;
+        sw.s21 = sw.s21Raw;
+
+        auto imp = computeImpedanceSweep(sw, ImpedanceMethod::S11_Reflection, 50.0);
+        auto srf = findSelfResonantFrequency(imp);
+        if (!srf.has_value() || !near(*srf, 503.29e3, 15e3)) {
+            throw std::runtime_error("Pseudo-log low-frequency SRF detection failed");
+        }
+
+        auto gd = computeVnaTrace(sw.freqHz, sw.s21, VnaFormat::GroupDelayNs);
+        for (size_t i = 2; i + 2 < gd.size(); ++i) {
+            if (!near(gd[i], 5.0, 0.05)) {
+                throw std::runtime_error("Pseudo-log Group Delay inaccurate at idx " + std::to_string(i) +
+                                         ": " + std::to_string(gd[i]));
+            }
+        }
+
+        // Cross-grid SOLT: linear calibration applied to pseudo-log sweep
+        CalibrationData cal;
+        SweepData linO, linS, linL;
+        const Complex e00(0.03, -0.02), e11(0.05, 0.04), eTrack(0.92, -0.05);
+        auto distort = [&](Complex g) { return e00 + (eTrack * g) / (1.0 - e11 * g); };
+        for (int i = 0; i < 101; ++i) {
+            double f = 50e3 + (300e6 - 50e3) * static_cast<double>(i) / 100.0;
+            linO.freqHz.push_back(f); linO.s11Raw.push_back(distort(Complex(1.0, 0.0))); linO.s21Raw.emplace_back(0.0, 0.0);
+            linS.freqHz.push_back(f); linS.s11Raw.push_back(distort(Complex(-1.0, 0.0))); linS.s21Raw.emplace_back(0.0, 0.0);
+            linL.freqHz.push_back(f); linL.s11Raw.push_back(distort(Complex(0.0, 0.0))); linL.s21Raw.emplace_back(0.0, 0.0);
+        }
+        cal.setStandard('O', linO);
+        cal.setStandard('S', linS);
+        cal.setStandard('L', linL);
+
+        SweepData meas = sw;
+        for (size_t i = 0; i < meas.size(); ++i) {
+            meas.s11Raw[i] = distort(sw.s11[i]);
+        }
+        cal.apply(meas, 50.0);
+        for (size_t i = 0; i < meas.size(); ++i) {
+            if (std::abs(meas.s11[i] - sw.s11[i]) > 1e-4) {
+                throw std::runtime_error("Cross-grid SOLT calibration error on pseudo-log sweep");
+            }
+        }
+
+        // TDR & Time Gate polar-unwrapped resampling on pseudo-log grid
+        // Single reflection at 2.0 m (VF = 0.66 -> round-trip delay ~ 20.22 ns)
+        const double vf = 0.66;
+        const double rtDelay = (2.0 * 2.0) / (299792458.0 * vf);
+        std::vector<Complex> reflS11;
+        reflS11.reserve(logFreqs300.size());
+        for (double f : logFreqs300) {
+            reflS11.push_back(0.5 * std::polar(1.0, -2.0 * kPi * f * rtDelay));
+        }
+        TdrResult tdr = computeTdr(logFreqs300, reflS11, vf, WindowType::Hann, false);
+        if (tdr.distanceM.empty() || !near(tdr.bandpassPeakDistanceM, 2.0, 0.25)) {
+            throw std::runtime_error("Pseudo-log TDR peak distance mismatch: " +
+                                     std::to_string(tdr.bandpassPeakDistanceM));
+        }
+        TimeGateConfig gCfg;
+        gCfg.enabled = true;
+        gCfg.mode = GateMode::Bandpass;
+        gCfg.unit = GateUnit::DistanceM;
+        gCfg.startValue = 1.0;
+        gCfg.stopValue = 3.0;
+        gCfg.velocityFactor = vf;
+        auto gated = applyTimeDomainGate(logFreqs300, reflS11, gCfg, false);
+        if (gated.size() != reflS11.size() || !near(std::abs(gated[gated.size() / 2]), 0.5, 0.12)) {
+            throw std::runtime_error("Pseudo-log Time Domain Gate passband amplitude mismatch");
+        }
+    }
+
+    std::cout << "[PASS] Pseudo-log sweep segmentation (3/dec + auto-throttle), integer-Hz safety & RF analysis\n";
+}
+
+void testAppStateSaveAndRecall() {
+    const auto dir = std::filesystem::temp_directory_path() / std::filesystem::u8path("nanolite_設定状態テスト");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    const std::string fullPath = (dir / std::filesystem::u8path("全設定校正.vnas.json")).u8string();
+    const std::string calPath = (dir / std::filesystem::u8path("校正状態のみ.vnacal.json")).u8string();
+    const std::string setPath = (dir / std::filesystem::u8path("設定のみ.vnas.json")).u8string();
+
+    // 1. Build a rich 4-channel state with real 2-port SOLT + Thru S11 + Keysight 85032F + Port Ext on Ch1
+    AppSetupState src = AppSetupState::makeDefault();
+    src.language = "en";
+    src.activeChannel = 2;  // Ch3
+    src.altSweepEnabled = true;
+    src.multiChViewMode = 3;  // SplitGrid
+    src.autoRestoreSession = true;
+    src.lastPort = "COM8";
+    src.window = {true, 1440, 900, false, 600};
+
+    // Synthesize distorted 2-port SOLT standards for Ch1 (50 kHz - 300 MHz, 21 pts)
+    auto& ch0 = src.channels[0];
+    ch0.startMHz = 0.05;
+    ch0.stopMHz = 300.0;
+    ch0.points = 21;
+    ch0.averages = 4;
+    ch0.ifbwHz = 400;
+    ch0.sweepSpacing = SweepSpacing::Log;
+    ch0.z0Ohm = 50.0;
+    ch0.vnaFormatIdx = 5;  // ReturnLoss
+    ch0.vnaLogX = true;
+    ch0.impLogX = false;
+    ch0.vnaYRanges[0] = {false, -70.0, 5.0, true};
+    ch0.vnaMarkers.activeIdx = 1;
+    ch0.vnaMarkers.items[0] = {true, 10.5};
+    ch0.vnaMarkers.items[1] = {true, 145.0};
+    ch0.gateCfg.enabled = true;
+    ch0.gateCfg.mode = GateMode::Notch;
+    ch0.gateCfg.startValue = 0.5;
+    ch0.gateCfg.stopValue = 1.8;
+
+    ch0.calData.calKit = makeKeysight85032FCalKit(ConnectorSex::Male);
+    ch0.calData.calKit.enhancedResponse = true;
+    ch0.calData.portExtensionPs = 23.5;
+    const Complex e00(0.04, -0.03), e11(0.07, 0.05), eTrack(0.91, -0.06);
+    const Complex e30(0.002, -0.001), e22(0.06, -0.04), eThruTrack(0.88, 0.04);
+    auto distort1P = [&](Complex g) { return e00 + (eTrack * g) / (1.0 - e11 * g); };
+
+    SweepData swO, swS, swL, swI, swT;
+    for (int i = 0; i < 21; ++i) {
+        const double f = 50e3 + (300e6 - 50e3) * static_cast<double>(i) / 20.0;
+        const Complex gO = evalStandardGamma1Port(ch0.calData.calKit.openStd, f, 50.0);
+        const Complex gS = evalStandardGamma1Port(ch0.calData.calKit.shortStd, f, 50.0);
+        const Complex gL = evalStandardGamma1Port(ch0.calData.calKit.loadStd, f, 50.0);
+        const TwoPortS tStd = evalStandardTwoPort(ch0.calData.calKit.thruStd, f, 50.0);
+        const Complex detT = tStd.s11 * tStd.s22 - tStd.s12 * tStd.s21;
+        const Complex gammaInT = tStd.s11 + (tStd.s12 * tStd.s21 * e22) / (1.0 - tStd.s22 * e22);
+        const Complex mT11 = distort1P(gammaInT);
+        const Complex mT21 = e30 + (eThruTrack * tStd.s21) / (1.0 - e11 * tStd.s11 - e22 * tStd.s22 + e11 * e22 * detT);
+
+        swO.freqHz.push_back(f); swO.s11Raw.push_back(distort1P(gO)); swO.s21Raw.emplace_back(0.0, 0.0);
+        swS.freqHz.push_back(f); swS.s11Raw.push_back(distort1P(gS)); swS.s21Raw.emplace_back(0.0, 0.0);
+        swL.freqHz.push_back(f); swL.s11Raw.push_back(distort1P(gL)); swL.s21Raw.emplace_back(0.0, 0.0);
+        swI.freqHz.push_back(f); swI.s11Raw.push_back(distort1P(gL)); swI.s21Raw.push_back(e30);
+        swT.freqHz.push_back(f); swT.s11Raw.push_back(mT11); swT.s21Raw.push_back(mT21);
+    }
+    ch0.calData.setStandard('O', swO);
+    ch0.calData.setStandard('S', swS);
+    ch0.calData.setStandard('L', swL);
+    ch0.calData.setStandard('I', swI);
+    ch0.calData.setStandard('T', swT);
+    ch0.hasCalibration = true;
+
+    // Customize Ch2 with 75 Ohm & TRL solved calibration
+    auto& ch1 = src.channels[1];
+    ch1.startMHz = 430.0;
+    ch1.stopMHz = 440.0;
+    ch1.points = 51;
+    ch1.z0Ohm = 75.0;
+    ch1.impMethod = ImpedanceMethod::S21_ShuntThru;
+    ch1.impModelIdx = 1;
+
+    std::string err;
+    if (!saveAppSetupState(fullPath, src, StateScope::Full, err, true) ||
+        !saveAppSetupState(calPath, src, StateScope::CalibrationOnly, err, false) ||
+        !saveAppSetupState(setPath, src, StateScope::SettingsOnly, err, false)) {
+        throw std::runtime_error("saveAppSetupState failed: " + err);
+    }
+
+    // 2. Verify Full round-trip + exact calibrated S11/S21 recovery without re-calibrating
+    AppSetupState loadedFull;
+    if (!loadAppSetupState(fullPath, loadedFull, err)) {
+        throw std::runtime_error("loadAppSetupState(full) failed: " + err);
+    }
+    if (loadedFull.scope != StateScope::Full ||
+        loadedFull.language != "en" ||
+        loadedFull.activeChannel != 2 ||
+        !loadedFull.altSweepEnabled ||
+        loadedFull.multiChViewMode != 3 ||
+        loadedFull.lastPort != "COM8" ||
+        !loadedFull.window.valid || loadedFull.window.width != 1440 ||
+        loadedFull.channels[0].sweepSpacing != SweepSpacing::Log ||
+        !loadedFull.channels[0].vnaLogX ||
+        loadedFull.channels[0].impLogX ||
+        !near(loadedFull.channels[0].vnaYRanges[0].minVal, -70.0, 1e-6) ||
+        !near(loadedFull.channels[0].vnaMarkers.items[1].x, 145.0, 1e-6) ||
+        !loadedFull.channels[0].gateCfg.enabled ||
+        loadedFull.channels[0].gateCfg.mode != GateMode::Notch ||
+        !near(loadedFull.channels[1].z0Ohm, 75.0, 1e-6) ||
+        loadedFull.channels[1].impMethod != ImpedanceMethod::S21_ShuntThru) {
+        throw std::runtime_error("Full state round-trip field mismatch");
+    }
+
+    // Apply original vs restored CalibrationData to a synthetic DUT and assert identical de-embedded S11/S21
+    SweepData dutOrig, dutRestored;
+    const Complex dutS11True(0.25, -0.35), dutS21True(0.6, 0.2);
+    for (double f : swO.freqHz) {
+        dutOrig.freqHz.push_back(f);
+        dutOrig.s11Raw.push_back(distort1P(dutS11True));
+        dutOrig.s21Raw.push_back(e30 + (eThruTrack * dutS21True) / (1.0 - e11 * dutS11True));
+    }
+    dutRestored = dutOrig;
+    src.channels[0].calData.apply(dutOrig, 50.0);
+    loadedFull.channels[0].calData.apply(dutRestored, 50.0);
+    for (size_t i = 0; i < dutOrig.size(); ++i) {
+        if (std::abs(dutOrig.s11[i] - dutRestored.s11[i]) > 1e-9 ||
+            std::abs(dutOrig.s21[i] - dutRestored.s21[i]) > 1e-9) {
+            throw std::runtime_error("Restored Full state calibration diverged from original calibration");
+        }
+    }
+
+    // 3. Verify CalibrationOnly file & extracting CalibrationOnly from Full file
+    AppSetupState loadedCal;
+    if (!loadAppSetupState(calPath, loadedCal, err) || loadedCal.scope != StateScope::CalibrationOnly) {
+        throw std::runtime_error("loadAppSetupState(calibration_only) failed: " + err);
+    }
+    VnaChannelCore targetCore;
+    targetCore.startMHz = 100.0;
+    targetCore.stopMHz = 200.0;
+    targetCore.sweepSpacing = SweepSpacing::Linear;
+    targetCore.gateCfg.enabled = false;
+    bool applySet = false, applyCal = false;
+    if (!resolveStateLoadActions(loadedCal.scope, StateLoadMode::Auto, applySet, applyCal, err) ||
+        applySet || !applyCal) {
+        throw std::runtime_error("resolveStateLoadActions(cal_only, auto) mismatch");
+    }
+    loadedCal.channels[0].applyCoreTo(targetCore, applySet, applyCal);
+    if (!near(targetCore.startMHz, 100.0, 1e-6) ||
+        targetCore.sweepSpacing != SweepSpacing::Linear ||
+        !targetCore.calData.canApply1Port() ||
+        !targetCore.calData.canApply2Port() ||
+        !targetCore.calData.hasThruS11 ||
+        !near(targetCore.calData.portExtensionPs, 23.5, 1e-6)) {
+        throw std::runtime_error("CalibrationOnly recall overwrote settings or lost calibration");
+    }
+
+    // Extracting calibration only from Full file must succeed; from SettingsOnly must fail cleanly
+    if (!resolveStateLoadActions(StateScope::Full, StateLoadMode::CalibrationOnly, applySet, applyCal, err) ||
+        applySet || !applyCal) {
+        throw std::runtime_error("Extracting CalibrationOnly from Full state failed");
+    }
+    if (resolveStateLoadActions(StateScope::SettingsOnly, StateLoadMode::CalibrationOnly, applySet, applyCal, err)) {
+        throw std::runtime_error("Expected error when requesting CalibrationOnly from SettingsOnly file");
+    }
+
+    // SettingsOnly recall must preserve existing calibration on targetCore
+    AppSetupState loadedSet;
+    if (!loadAppSetupState(setPath, loadedSet, err) || loadedSet.scope != StateScope::SettingsOnly) {
+        throw std::runtime_error("loadAppSetupState(settings_only) failed");
+    }
+    if (!resolveStateLoadActions(loadedSet.scope, StateLoadMode::Auto, applySet, applyCal, err) ||
+        !applySet || applyCal) {
+        throw std::runtime_error("resolveStateLoadActions(settings_only, auto) mismatch");
+    }
+    loadedSet.channels[0].applyCoreTo(targetCore, applySet, applyCal);
+    if (!near(targetCore.startMHz, 0.05, 1e-6) || !targetCore.calData.canApply1Port()) {
+        throw std::runtime_error("SettingsOnly recall failed to update settings or wiped existing calibration");
+    }
+
+    // 4. Summary helper & corrupt/out-of-range JSON safety
+    if (summarizeStateFileBrief(fullPath).empty() || summarizeStateFileBrief(calPath).empty() ||
+        !summarizeStateFileBrief((dir / "missing.vnas.json").u8string()).empty()) {
+        throw std::runtime_error("summarizeStateFileBrief mismatch");
+    }
+    {
+        JsonValue badFmt;
+        parseJson(R"({"format":"WrongTool","version":1,"channels":[]})", badFmt, err);
+        AppSetupState dummy;
+        if (appSetupStateFromJson(badFmt, "", dummy, err)) {
+            throw std::runtime_error("Expected rejection of invalid format tag");
+        }
+
+        // Out-of-range values must clamp safely instead of crashing
+        JsonValue wild;
+        parseJson(
+            R"({"format":"NanoLite_VNA_Suite_State","version":1,"scope":"settings_only","global":{"active_channel":99,"multi_ch_view_mode":"bogus"},"channels":[{"channel":1,"start_mhz":-5,"stop_mhz":-1,"points":999999,"averages":-10,"z0_ohm":-50,"vna_y_ranges":[{"auto_scale":false,"min":20,"max":-20}]}]})",
+            wild,
+            err);
+        AppSetupState clamped;
+        if (!appSetupStateFromJson(wild, "", clamped, err)) {
+            throw std::runtime_error("Expected safe clamping for out-of-range settings JSON: " + err);
+        }
+        if (clamped.activeChannel != 3 ||
+            clamped.channels[0].points != 4001 ||
+            clamped.channels[0].averages != 1 ||
+            clamped.channels[0].z0Ohm <= 0.0 ||
+            clamped.channels[0].stopMHz <= clamped.channels[0].startMHz ||
+            !clamped.channels[0].vnaYRanges[0].autoScale) {
+            throw std::runtime_error("Out-of-range state clamping did not enforce safe bounds");
+        }
+    }
+
+    std::filesystem::remove_all(dir, ec);
+    std::cout << "[PASS] AppSetupState Save/Recall (Full + Cal, Cal-Only, Settings-Only, UTF-8 path, clamping)\n";
 }
 
 void testReferenceManualRenderer() {
@@ -1669,6 +2362,8 @@ int main(int argc, char** argv) {
         testJsonAndMcpServer();
         testCalKitDataBasedAndTrl();
         testAxisFormatting();
+        testPseudoLogSweepAndAnalysis();
+        testAppStateSaveAndRecall();
         testReferenceManualRenderer();
         if (runHw) {
             testHardware();
